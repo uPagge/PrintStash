@@ -28,6 +28,7 @@ upgrading.** See the [DuckDB upgrade guide](UPGRADE.md#switching-from-clickhouse
 
 ### Fixed
 
+- Collections with different names can be moved to the same parent even when their names produce the same internal URL segment.
 - Exclude prints from Statistics while their printer, Model, Artifact, or collection is in Trash. Restoring those records restores their contribution to the totals.
 
 - Fix browser-extension uploads returning a server error on filesystems that use unsigned 64-bit inode numbers.
