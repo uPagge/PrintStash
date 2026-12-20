@@ -15,13 +15,23 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
+from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
+from app.core.security import (
+    ApiKeyOperation,
+    DelegatedMCPIdentity,
+    McpPrinterOperation,
+    delegated_mcp_identity,
+)
 from app.db.models import (
+    FileType,
+    PrinterRole,
     PrintJob,
     PrintJobState,
 )
@@ -101,10 +111,21 @@ class TestSendToPrinter:
             bambu_access_code="access",
         )
 
-        with patch(
-            "app.modules.printing.printer_provider.BambuLanProvider.query_status",
-            new_callable=AsyncMock,
-            return_value={"result": {"status": {"print_stats": {"state": "printing"}}}},
+        # The file exists; the printer state decides, under the dispatch lease.
+        with (
+            patch(
+                "app.api.v1.printers.get_backend",
+                return_value=type(
+                    "FB", (), {"exists": staticmethod(lambda _p: True)}
+                )(),
+            ),
+            patch(
+                "app.modules.printing.printer_provider.BambuLanProvider.query_status",
+                new_callable=AsyncMock,
+                return_value={
+                    "result": {"status": {"print_stats": {"state": "printing"}}}
+                },
+            ),
         ):
             resp = client.post(
                 f"/api/v1/printers/{p.id}/send",
@@ -112,7 +133,7 @@ class TestSendToPrinter:
                 headers=auth_headers,
             )
 
-        assert resp.status_code == 409
+        assert resp.status_code == 409, resp.json()
         assert resp.json()["detail"] == "printer_not_ready"
         jobs = db_session.exec(
             select(PrintJob).where(PrintJob.printer_id == p.id)
@@ -203,8 +224,14 @@ class TestSendToPrinter:
         job = db_session.exec(select(PrintJob).where(PrintJob.printer_id == p.id)).one()
         assert job.state == PrintJobState.FAILED
 
+    @pytest.mark.parametrize("start_print", [False, True])
     def test_send_records_printer_file_inventory(
-        self, client: TestClient, auth_headers, db_session: Session, tmp_path
+        self,
+        client: TestClient,
+        auth_headers,
+        db_session: Session,
+        tmp_path,
+        start_print: bool,
     ):
         from app.db.models import PrinterFile
 
@@ -241,16 +268,33 @@ class TestSendToPrinter:
                 "app.modules.printing.moonraker.MoonrakerClient.upload_gcode",
                 new_callable=AsyncMock,
             ) as mock_upload,
+            patch(
+                "app.modules.printing.printer_provider.MoonrakerProvider.start",
+                new_callable=AsyncMock,
+            ) as mock_start,
         ):
             mock_upload.return_value = {"result": "ok"}
             resp = client.post(
                 f"/api/v1/printers/{p.id}/send",
-                json={"file_id": f.id, "start_print": False},
+                json={"file_id": f.id, "start_print": start_print},
                 headers=auth_headers,
             )
 
         assert resp.status_code == 200
-        assert resp.json()["state"] == PrintJobState.COMPLETED.value
+        expected = PrintJobState.STARTED if start_print else PrintJobState.COMPLETED
+        assert resp.json()["state"] == expected.value
+        db_session.expire_all()
+        acknowledged = db_session.get_one(PrintJob, resp.json()["id"])
+        assert acknowledged.state is expected
+        if start_print:
+            assert acknowledged.start_requested_at is not None
+            assert acknowledged.start_confirmed_at is not None
+            assert acknowledged.start_requested_at <= acknowledged.start_confirmed_at
+            mock_start.assert_awaited_once()
+        else:
+            assert acknowledged.start_requested_at is None
+            assert acknowledged.start_confirmed_at is None
+            mock_start.assert_not_awaited()
         row = db_session.exec(
             select(PrinterFile).where(PrinterFile.printer_id == p.id)
         ).one()
@@ -322,10 +366,19 @@ class TestSendToPrinter:
             bambu_access_code="access",
         )
 
-        with patch(
-            "app.modules.printing.printer_provider.BambuLanProvider.query_status",
-            new_callable=AsyncMock,
-            side_effect=ProviderError("boom", code="printer_offline"),
+        # The file exists; the printer state decides, under the dispatch lease.
+        with (
+            patch(
+                "app.api.v1.printers.get_backend",
+                return_value=type(
+                    "FB", (), {"exists": staticmethod(lambda _p: True)}
+                )(),
+            ),
+            patch(
+                "app.modules.printing.printer_provider.BambuLanProvider.query_status",
+                new_callable=AsyncMock,
+                side_effect=ProviderError("boom", code="printer_offline"),
+            ),
         ):
             resp = client.post(
                 f"/api/v1/printers/{p.id}/send",
@@ -415,6 +468,98 @@ class TestSendToPrinter:
         )
         assert resp.status_code == 404
         assert resp.json()["detail"] == "file_not_found"
+
+    @pytest.mark.parametrize("operation", ["send", "start"])
+    def test_checks_printer_access_before_a_trashed_revision(
+        self,
+        client,
+        make_user,
+        headers_for,
+        make_printer,
+        make_model,
+        make_file,
+        operation,
+    ):
+        artifact = make_file(make_model(), file_type=FileType.GCODE, trashed=True)
+
+        response = client.post(
+            f"/api/v1/printers/{make_printer().id}/{operation}",
+            json={"file_id": artifact.id, "remote_filename": "part.gcode"},
+            headers=headers_for(make_user()),
+        )
+
+        assert response.status_code == 403, response.text
+        assert response.json()["detail"] == "printer_permission_denied"
+
+    @pytest.mark.parametrize("operation", ["send", "start"])
+    @pytest.mark.parametrize(
+        ("trashed", "status", "detail"),
+        [
+            pytest.param(False, 403, "collection_permission_denied", id="live"),
+            pytest.param(True, 404, "file_not_found", id="trashed"),
+        ],
+    )
+    def test_refuses_a_revision_outside_the_callers_collections(
+        self,
+        client,
+        db_session,
+        make_user,
+        headers_for,
+        make_printer,
+        grant_printer_role,
+        make_collection,
+        make_model,
+        make_file,
+        operation,
+        trashed,
+        status,
+        detail,
+    ):
+        operator = make_user()
+        printer = make_printer()
+        grant_printer_role(operator, printer, PrinterRole.PRINT)
+        artifact = make_file(
+            make_model(collection=make_collection()),
+            file_type=FileType.GCODE,
+            trashed=trashed,
+        )
+
+        response = client.post(
+            f"/api/v1/printers/{printer.id}/{operation}",
+            json={"file_id": artifact.id, "remote_filename": "part.gcode"},
+            headers=headers_for(operator),
+        )
+
+        assert response.status_code == status, response.text
+        assert response.json()["detail"] == detail
+        assert db_session.exec(select(PrintJob)).all() == []
+
+    def test_denies_direct_send_to_a_delegated_mcp_credential(
+        self, client, make_user, make_printer, make_model, make_file
+    ):
+        """MCP prints through the queue; every grant together still excludes send."""
+        owner = make_user(superuser=True)
+        artifact = make_file(make_model(), file_type=FileType.GCODE)
+        printer = make_printer()
+        token = delegated_mcp_identity.set(
+            DelegatedMCPIdentity(
+                user_id=owner.id,
+                auth_version=owner.auth_version,
+                expires_at=int(time()) + 600,
+                operations=frozenset(ApiKeyOperation),
+                administration=True,
+                printer_operations=frozenset(McpPrinterOperation),
+            )
+        )
+        try:
+            response = client.post(
+                f"/api/v1/printers/{printer.id}/send", json={"file_id": artifact.id}
+            )
+        finally:
+            delegated_mcp_identity.reset(token)
+
+        assert response.status_code == 403, response.text
+        assert response.json()["detail"] == "mcp_permission_denied"
 
     def test_send_provider_error_marks_job_failed(
         self, client: TestClient, auth_headers, db_session: Session

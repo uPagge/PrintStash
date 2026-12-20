@@ -14,8 +14,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlmodel import Session
 
-from app.api.v1.files import serve_artifact, stl_response, thumbnail_response
-from app.core.ratelimit import rate_limit
+from app.api.admission import RequestLimit
+from app.api.v1.files import (
+    serve_artifact,
+    stl_response,
+    thumbnail_response,
+    viewer_mesh_response,
+)
 from app.core.security import require_user
 from app.db.models import CollectionRole, FileType, Model, ShareLink, SystemConfig, User
 from app.db.session import get_session
@@ -23,7 +28,12 @@ from app.modules.identity import rbac, share
 from app.modules.library import model_covers
 from app.modules.media.preview_contracts import PreviewSize, ViewId
 from app.modules.storage.artifact_delivery import DeliveryPurpose
-from app.schemas.share import ShareLinkCreate, ShareLinkCreated, ShareLinkRead
+from app.schemas.share import (
+    PublicModelRead,
+    ShareLinkCreate,
+    ShareLinkCreated,
+    ShareLinkRead,
+)
 
 _MESH_TYPES = {
     FileType.STL,
@@ -46,28 +56,40 @@ _MESH_TYPES = {
 router = APIRouter(
     prefix="/share",
     tags=["share"],
-    dependencies=[Depends(rate_limit(120, 60.0))],
+    dependencies=[Depends(RequestLimit("share", 120))],
 )
 
 
-@router.get("/{token}", summary="Public read-only view of a shared model")
-def get_shared_model(token: str, session: Session = Depends(get_session)):
+@router.get(
+    "/{token}",
+    response_model=PublicModelRead,
+    summary="Public read-only view of a shared model",
+)
+def get_shared_model(
+    token: str, session: Session = Depends(get_session)
+) -> PublicModelRead:
     link = share.resolve_share(session, token)
     share.record_access(session, link)
     from app.modules.library.model_views import previews
+    from app.modules.library.model_views.viewer_meshes import viewer_mesh_urls
 
     model = session.get(Model, link.model_id)
     if model is None:
         raise HTTPException(status_code=404, detail="not_found")
-    preview = previews.summaries(session, [model], root=f"/api/v1/share/{token}")[
-        link.model_id
-    ]
+    root = f"/api/v1/share/{token}"
+    preview = previews.summaries(session, [model], root=root)[link.model_id]
     if preview.kind == "artifact":
         share.share_file_or_404(session, link, preview.file_id)
     from app.modules.derivatives.policy import render_appearance
 
     look = render_appearance(session.get(SystemConfig, 1)).look
-    return share.public_detail(session, link, preview, look)
+    return share.public_detail(
+        session,
+        link,
+        preview,
+        look,
+        viewer_mesh_urls(session, link.model_id, root=root),
+    )
 
 
 @router.get("/{token}/thumbnail", summary="Thumbnail of a shared model")
@@ -116,6 +138,26 @@ def get_shared_stl(
     if f.file_type not in _MESH_TYPES:
         raise HTTPException(status_code=404, detail="not_found")
     return stl_response(session, f, request, DeliveryPurpose.PUBLIC_SHARE)
+
+
+@router.get(
+    "/{token}/files/{file_id}/viewer-mesh",
+    summary="Serve a shared mesh file's compact viewer mesh",
+    description=(
+        "The public viewer's counterpart of `/files/{id}/viewer-mesh`, named by "
+        "`files[].viewer_mesh_url`; never stored by the browser. 404 while none "
+        "is ready: read `/share/{token}/files/{id}/stl` instead."
+    ),
+)
+def get_shared_viewer_mesh(
+    token: str,
+    file_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    link = share.resolve_share(session, token)
+    f = share.share_file_or_404(session, link, file_id)
+    return viewer_mesh_response(session, f, request, DeliveryPurpose.PUBLIC_SHARE)
 
 
 @router.get(

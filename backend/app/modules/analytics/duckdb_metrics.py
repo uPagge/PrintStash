@@ -112,6 +112,9 @@ _SQL = {
     MetricKind.FAILURES_BY_CATEGORY: _metric(
         Measure("failed", "count(*)", "*"), population=_FAILED
     ),
+    MetricKind.FAILURES_BY_PRINTER: _metric(
+        Measure("failed", "count(*)", "*"), population=_FAILED
+    ),
     MetricKind.SUCCESS_RATE: _metric(
         Ratio(
             "success_rate",
@@ -529,6 +532,10 @@ def _source(
                 ) reading(sensor, deviation_c, heatup_seconds)
                 WHERE s.present
             """)
+        case MetricSource.PRINTER_STATE_INTERVAL:
+            # _read sends utilization to read_utilization before building SQL
+            # facts, so reaching here is a routing bug, not a request error.
+            raise RuntimeError("Printer state intervals have no SQL fact source")
 
 
 def _bucket(calendar: Calendar, time_column: str, bindings: dict) -> str:

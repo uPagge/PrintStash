@@ -1,6 +1,7 @@
 import type { JobProductionCost, PrinterExpenses } from "./production-costing";
 import type { ModelPreviews } from "./previews";
 import type { EditingBase } from "./editing";
+import type { PlannedSpoolRead, ReportedSpoolRead } from "./print-spools";
 import type { PreviewLook } from "./config";
 import type {
   PrintJobIdentityRead,
@@ -116,6 +117,8 @@ export interface FileRead {
   is_external?: boolean;
   uploaded_at: string;
   metadata: MetadataRead | null;
+  /** The compact mesh the 3D viewer reads, once derived. */
+  viewer_mesh_url?: string;
   tags: string[];
 }
 
@@ -234,6 +237,10 @@ export interface ModelPrintJobRead {
   production_cost?: JobProductionCost | null;
   spool_id: number | null;
   spool_name: string | null;
+  planned_spools: PlannedSpoolRead[];
+  reported_spools: ReportedSpoolRead[];
+  plate_index: number | null;
+  batch_id: number | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
@@ -307,6 +314,18 @@ export interface TrashedModelRead {
   expires_at: string | null;
 }
 
+/** A trashed collection under a live parent; its trashed descendants go with it. */
+export interface TrashedCollectionRead {
+  id: number;
+  name: string;
+  path: string;
+  /** Where a restore puts it back; null at the library root. */
+  parent_path: string | null;
+  descendant_count: number;
+  deleted_at: string;
+  expires_at: string | null;
+}
+
 export interface TrashPurgeRead {
   purged_model_ids: number[];
   purged_count: number;
@@ -315,6 +334,10 @@ export interface TrashPurgeRead {
   storage_completed?: number;
   storage_pending?: number;
   storage_blocked?: number;
+}
+
+export interface CollectionTrashPurgeRead extends TrashPurgeRead {
+  purged_collection_ids: number[];
 }
 
 export type StorageCleanupStatus = "completed" | "pending" | "blocked" | "partial";
@@ -537,12 +560,15 @@ export type JobKind =
   | "backups.create"
   | "backups.retry_destination"
   | "backups.trash_gc"
+  | "derivatives.canonical_3mf"
   | "derivatives.gcode"
   | "derivatives.mesh"
   | "derivatives.previews"
+  | "derivatives.project_conversion"
   | "derivatives.plates"
   | "derivatives.project_profile"
   | "derivatives.toolpath"
+  | "derivatives.viewer_mesh"
   | "derivatives.viewer_stl"
   | "identity.retention"
   | "inference.model_download"
@@ -563,6 +589,11 @@ export type JobKind =
   | "notifications.deliver"
   | "notifications.retention"
   | "printing.dispatch"
+  | "printing.history_sync"
+  | "printing.energy"
+  | "printing.settle"
+  | "printing.backfill"
+  | "printing.energy_retention"
   | "search.caption"
   | "search.caption_queue"
   | "search.expand"
@@ -587,6 +618,7 @@ export type LaneName =
   | "maintenance"
   | "network"
   | "notify"
+  | "periodic"
   | "printing"
   | "reconcile"
   | "search"
@@ -600,7 +632,10 @@ export type DerivativeKind =
   | "previews"
   | "thumbnail"
   | "toolpath"
-  | "viewer_stl";
+  | "viewer_stl"
+  | "viewer_mesh"
+  | "canonical_3mf"
+  | "project_conversion";
 
 export type WorkPriority = "interactive" | "backfill";
 
@@ -944,8 +979,15 @@ export interface PublicFileRead {
   filament_cost: number | null;
   material_type: string | null;
   material_brand: string | null;
+  /** The compact mesh the public 3D viewer reads; omitted until derived. */
+  viewer_mesh_url?: string | null;
 }
 
+/**
+ * The anonymous share page's reading of backend `PublicModelRead`. It declares
+ * only what the page uses; `tests/repo/public-share-contract.test.ts` checks it
+ * against the published OpenAPI schema.
+ */
 export interface PublicModelRead {
   name: string;
   description: string | null;

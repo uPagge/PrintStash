@@ -8,6 +8,7 @@ and applies product-level capability gates.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from typing import (
     Any,
@@ -23,11 +24,13 @@ from typing import (
 from printstash_core.printers import (
     Capability,
     ElegooCentauriConfig,
+    HistoryPage,
     MoonrakerConfig,
     MotionAxis,
     OctoPrintConfig,
     PrinterClient,
     PrinterConfig,
+    PrinterSnapshot,
     ProviderCapabilities,
     ProviderError,
     ProviderId,
@@ -36,6 +39,7 @@ from printstash_core.printers import (
     TuningControl,
 )
 from printstash_core.printers.catalog import PROVIDER_DEFINITIONS
+from printstash_core.printers.moonraker_spoolman import SpoolmanObservation
 
 from app.db.models import Printer, PrinterProvider
 from app.modules.printing.bambu_adapter import BambuLanProvider
@@ -62,6 +66,7 @@ _METHOD_CAPABILITY: dict[str, Capability] = {
     "server_info": Capability.SERVER_INFO,
     "server_config": Capability.SERVER_CONFIG,
     "printer_config": Capability.PRINTER_CONFIG,
+    "print_history": Capability.PRINT_HISTORY,
 }
 
 
@@ -107,6 +112,20 @@ class PrinterProviderClient(Protocol):
         *,
         stop_event: asyncio.Event | None = None,
     ) -> None: ...
+
+
+async def query_dispatch_snapshot(
+    provider: PrinterProviderClient,
+) -> PrinterSnapshot | None:
+    """Only a status reply can authorize dispatch, never a bare push update."""
+    payload = await provider.query_status()
+    # The core decoder also accepts unwrapped subscription data. Keep that
+    # fallback out of request/reply checks, even if a top-level state is ready.
+    match payload:
+        case {"result": {"status": dict()}}:
+            return PrinterSnapshot.from_legacy_payload(payload)
+        case _:
+            return None
 
 
 def _require(printer: Printer, *fields: str) -> None:
@@ -268,6 +287,9 @@ class DelegatingProvider(BaseProvider):
     ) -> None:
         await self._call("subscribe_status", on_status, stop_event=stop_event)
 
+    async def print_history(self, *, since: datetime | None, limit: int) -> HistoryPage:
+        return await self._call("print_history", since=since, limit=limit)
+
 
 PROVIDERS: dict[PrinterProvider, type[Any]] = {}
 
@@ -298,6 +320,12 @@ class MoonrakerProvider(DelegatingProvider):
 
     async def server_info(self) -> dict[str, Any]:
         return await self._call("server_info")
+
+    async def inspect_spoolman(self) -> SpoolmanObservation:
+        return cast(SpoolmanObservation, await self._call("inspect_spoolman"))
+
+    async def aclose(self) -> None:
+        await self._call("aclose")
 
     @staticmethod
     def config_from_model(printer: Printer) -> MoonrakerConfig:
@@ -373,6 +401,14 @@ class PrusaLinkProvider(DelegatingProvider):
     provider = PrinterProvider.PRUSALINK
     capabilities = PROVIDER_DEFINITIONS[ProviderId.PRUSALINK].capabilities
     client_error = PrusaLinkError
+
+    async def start(
+        self,
+        remote_filename: str,
+        *,
+        before_publish: Callable[[], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        return await self._call("start", remote_filename, before_publish=before_publish)
 
     @staticmethod
     def config_from_model(printer: Printer) -> PrusaLinkConfig:

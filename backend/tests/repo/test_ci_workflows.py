@@ -29,21 +29,6 @@ def _commands(job: dict) -> str:
     return "\n".join(str(step.get("run", "")) for step in job["steps"])
 
 
-def _selected_test_files(rows: list[dict]) -> set[Path]:
-    backend = REPO_ROOT / "backend"
-    paths = [path for row in rows for path in row["paths"].split()]
-    return {
-        file.relative_to(backend)
-        for file in (backend / "tests").rglob("test_*.py")
-        if any(
-            fnmatch(str(file.relative_to(backend)), path)
-            if "*" in path
-            else file.relative_to(backend).is_relative_to(path)
-            for path in paths
-        )
-    }
-
-
 def _verifier_module():
     path = REPO_ROOT / "scripts/verify-ci-run.py"
     spec = importlib.util.spec_from_file_location("verify_ci_run", path)
@@ -193,6 +178,21 @@ class TestQuickGate:
         ):
             assert command in commands
         assert not job.get("needs") and not job.get("if")
+
+    def test_checks_the_canonical_3mf_crate_with_the_image_toolchain(self) -> None:
+        job = _workflow("ci.yml")["jobs"]["native-kernels"]
+        (step,) = [
+            step
+            for step in job["steps"]
+            if step.get("working-directory") == "backend/packages/printstash-3mf"
+        ]
+
+        for command in (
+            "cargo fmt --check",
+            "cargo clippy --locked --all-targets -- -D warnings",
+            "cargo test --locked",
+        ):
+            assert command in step["run"]
 
     def test_frontend_app_partitions_cover_every_shard_once(self) -> None:
         job = _workflow("ci.yml")["jobs"]["frontend-tests"]
@@ -458,9 +458,9 @@ class TestDeepSuite:
         quick_rows = _workflow("ci.yml")["jobs"]["backend"]["strategy"]["matrix"][
             "include"
         ]
-        assert len(ordinary) == 12
-        # PR jobs may use smaller partitions without changing the covered tree.
-        assert _selected_test_files(ordinary) == _selected_test_files(quick_rows)
+        assert {row["suite"]: row["paths"] for row in ordinary} == {
+            row["suite"]: row["paths"] for row in quick_rows
+        }
         assert len({row["suite"] for row in rows}) == len(rows)
         resources = [row for row in rows if row["lane"] == "full-resources"]
         assert {row["suite"] for row in resources} == {
@@ -488,9 +488,9 @@ class TestDeepSuite:
         assert all(row["lane"] in {"full-ordinary", "full-resources"} for row in rows)
         assert job["strategy"]["fail-fast"] is False
         assert job["env"]["COVERAGE_FILE"] == ".coverage.${{ matrix.suite }}"
-        assert (
-            "./scripts/test.sh ${{ matrix.lane }} ${{ matrix.paths }} -q --cov --cov-report="
-            in _commands(job)
+        assert test_step["run"] == (
+            "./scripts/test.sh ${{ matrix.lane }} ${{ matrix.paths }} -q "
+            "--cov --cov-report= --durations=20"
         )
         assert "./scripts/test.sh coverage" not in str(jobs)
         assert not job.get("continue-on-error", False)
@@ -772,20 +772,15 @@ class TestDeepSuite:
         assert "2 tests collected" in result.stdout
 
     def test_provisions_real_pid_namespaces_for_the_full_suite(self) -> None:
-        job_name, suite_name = "backend", "Test backend"
-        job = _workflow("deep-ci.yml")["jobs"][job_name]
-        steps = job["steps"]
-        prepare = next(
-            step
-            for step in steps
-            if step.get("name") == "Prepare PID namespace qualification"
-        )
-        suite = next(step for step in steps if step.get("name") == suite_name)
-        cleanup = next(
-            step
-            for step in steps
-            if step.get("name") == "Remove PID namespace qualification"
-        )
+        job = _workflow("deep-ci.yml")["jobs"]["backend"]
+        expected = [
+            "Prepare PID namespace qualification",
+            "Test backend",
+            "Remove PID namespace qualification",
+        ]
+        steps = [step for step in job["steps"] if step.get("name") in expected]
+        assert [step["name"] for step in steps] == expected
+        prepare, _, cleanup = steps
 
         assert job["runs-on"] == "ubuntu-latest"
         assert job["defaults"]["run"]["working-directory"] == "backend"
@@ -793,7 +788,6 @@ class TestDeepSuite:
         assert "if" not in prepare
         assert not prepare.get("continue-on-error", False)
         assert not job.get("continue-on-error", False)
-        assert steps.index(prepare) < steps.index(suite) < steps.index(cleanup)
         assert cleanup["if"] == "always()"
         assert cleanup["run"] == "bash ../scripts/prepare-ci-pid-namespace.sh cleanup"
         assert not cleanup.get("continue-on-error", False)

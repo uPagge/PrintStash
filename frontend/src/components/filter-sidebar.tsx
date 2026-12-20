@@ -50,11 +50,11 @@ import type {
 } from "@/types/outliner";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Localized } from "@/components/ui/localized";
-import { useI18n } from "@/lib/i18n";
+import { useCollectionDragAccessibility, useI18n } from "@/lib/i18n";
 import {
   Box,
-  Boxes,
   ChevronRight,
+  CircleAlert,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -65,8 +65,8 @@ import {
   Search,
   Trash2,
   X,
-  RefreshCw,
 } from "lucide-react";
+import { MultipartSet } from "@/components/ui/multipart-set";
 import { Printer3D } from "@/components/ui/printer-3d";
 import {
   DndContext,
@@ -179,6 +179,7 @@ function DraggableModelLeaf({
   const router = useRouter();
   const { attributes, listeners, setNodeRef } = useDraggable({
     id: `model-${model.id}`,
+    attributes: { roleDescription: uiText("dnd.draggableRole") },
     disabled: !enabled || moving,
     data: { type: "model", model } satisfies DragPayload,
   });
@@ -234,6 +235,7 @@ function MultipartLeaf({
   const router = useRouter();
   const { attributes, listeners, setNodeRef } = useDraggable({
     id: `multipart-${multipart.id}`,
+    attributes: { roleDescription: uiText("dnd.draggableRole") },
     disabled: !enabled || moving,
     data: { type: "multipart", multipart } satisfies DragPayload,
   });
@@ -258,7 +260,7 @@ function MultipartLeaf({
         title={uiText("{value1} · Multipart set", { value1: String(multipart.name) })}
         data-outliner-entry={`/multipart-models/${multipart.id}`}
       >
-        <Boxes className="h-3.5 w-3.5 flex-shrink-0 text-primary" />
+        <MultipartSet className="h-3.5 w-3.5 flex-shrink-0 text-primary" />
         <span className="truncate">{multipart.name}</span>
       </div>
     </Localized>
@@ -362,6 +364,8 @@ function revealId(parentId: number | null, nodes: CollectionNodeRead[]): number 
 interface PageState {
   isPending: boolean;
   isError: boolean;
+  isFetching: boolean;
+  errorUpdatedAt: number;
   isFetchNextPageError: boolean;
   isFetchingNextPage: boolean;
   hasNextPage: boolean;
@@ -369,34 +373,69 @@ interface PageState {
   fetchNextPage: () => Promise<object>;
 }
 
+function showLoadError(query: Pick<PageState, "isError" | "isPending" | "errorUpdatedAt">) {
+  // An initial read goes back to pending during a retry. Keep its error and
+  // action in place until the retry returns data.
+  return query.isError || (query.isPending && query.errorUpdatedAt > 0);
+}
+
+/**
+ * A failed tree read reads as one quiet row of the tree: the cause beside the
+ * branch it belongs to, and a compact Retry that stays in place while it runs.
+ */
+function TreeLoadError({
+  message,
+  retry,
+  retrying,
+}: {
+  message: string;
+  retry: () => Promise<object>;
+  retrying: boolean;
+}) {
+  const { t } = useI18n();
+  return (
+    <div
+      role="alert"
+      className="flex min-w-0 items-start gap-1.5 px-1 py-1.5 text-xs leading-4 text-muted-foreground"
+    >
+      <CircleAlert aria-hidden className="mt-px size-3.5 shrink-0 text-destructive" />
+      {/* Retry follows the cause as words do, so a long cause wraps without a gap. */}
+      <p className="min-w-0 flex-1">
+        {message}{" "}
+        <button
+          type="button"
+          disabled={retrying}
+          onClick={() => void retry()}
+          className="inline-flex items-center gap-1 rounded-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:text-muted-foreground disabled:no-underline"
+        >
+          {retrying && <LoaderCircle aria-hidden className="size-3 animate-spin" />}
+          {t("Retry")}
+        </button>
+      </p>
+    </div>
+  );
+}
+
 function PageControls({
   query,
   label,
+  loadError,
   initial,
 }: {
   query: PageState;
   label: string;
+  loadError: string;
   initial: boolean;
 }) {
-  useUiLocale();
-  if (initial && query.isPending) return <Skeleton className="my-1 h-4 w-3/4" />;
-  if (query.isError)
+  if (showLoadError(query))
     return (
-      <div role="status" className="py-1 text-xs text-muted-foreground">
-        {uiText("Could not load this list.")}
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={query.isFetchingNextPage}
-          onClick={() =>
-            void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())
-          }
-        >
-          <RefreshCw className="h-4 w-4" aria-hidden />
-          {uiText("Retry")}
-        </Button>
-      </div>
+      <TreeLoadError
+        message={loadError}
+        retry={query.isFetchNextPageError ? query.fetchNextPage : query.refetch}
+        retrying={query.isFetching}
+      />
     );
+  if (initial && query.isPending) return <Skeleton className="my-1 h-4 w-3/4" />;
   if (!query.hasNextPage) return null;
   return (
     <Button
@@ -447,6 +486,7 @@ function EntryLevel({ collectionId, ctx }: { collectionId: number | null; ctx: T
         query={query}
         initial={query.data === undefined}
         label={uiText("Show more models")}
+        loadError={uiText("Could not load Models.")}
       />
     </>
   );
@@ -500,12 +540,13 @@ function CollectionLevel({ parentId, ctx }: { parentId: number | null; ctx: Tree
         query={query}
         initial={query.data === undefined}
         label={uiText("Show more folders")}
+        loadError={uiText("Could not load collections.")}
       />
-      {needsReveal && reveal.isError && (
-        <PageControls
-          query={{ ...reveal, hasNextPage: false }}
-          initial={false}
-          label={uiText("Show more folders")}
+      {needsReveal && showLoadError(reveal) && (
+        <TreeLoadError
+          message={uiText("Could not show the selected collection.")}
+          retry={reveal.refetch}
+          retrying={reveal.isFetching}
         />
       )}
     </>
@@ -557,7 +598,7 @@ function SearchResults({
             ) : entry.kind === "model" ? (
               <Box className="h-3 w-3 shrink-0" />
             ) : (
-              <Boxes className="h-3 w-3 shrink-0" />
+              <MultipartSet className="h-3 w-3 shrink-0" />
             )}
             <span className="truncate">{entry.name}</span>
           </Button>
@@ -581,6 +622,7 @@ function SearchResults({
         query={query}
         initial={query.data === undefined}
         label={uiText("Show more results")}
+        loadError={uiText("Could not load search results.")}
       />
     </div>
   );
@@ -612,6 +654,7 @@ function CollectionTreeRow({
     isDragging,
   } = useDraggable({
     id: dragId,
+    attributes: { roleDescription: uiText("dnd.draggableRole") },
     disabled: !ctx.dragEnabled || moving,
     data: { type: "collection", collection: node } satisfies DragPayload,
   });
@@ -660,9 +703,9 @@ function CollectionTreeRow({
             <p className="text-3xs text-muted-foreground mb-1.5 leading-snug">
               {hasContent
                 ? uiText(
-                    "Folders cannot be restored. Their models can be restored from Trash to the Library root.",
+                    "Folders can be restored from Trash. Their models and documents restore separately, to the Library root.",
                   )
-                : uiText("This folder cannot be restored.")}
+                : uiText("This folder can be restored from Trash.")}
             </p>
             <div className="flex gap-1">
               <button
@@ -723,7 +766,8 @@ function CollectionTreeRow({
               {...listeners}
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
-              onPointerEnter={() => onIntent?.(node.path)}
+              // Movement, not entry: see useIntentPrefetch.
+              onPointerMove={() => onIntent?.(node.path)}
               onFocus={() => onIntent?.(node.path)}
               onPointerLeave={() => onIntent?.(null)}
               onBlur={() => onIntent?.(null)}
@@ -842,6 +886,10 @@ function DroppableAllModels({
     </>
   );
 }
+
+// Module-level: dnd-kit memoizes sensors by these options' identity, so a literal
+// would give every render a new drag context for each tree row.
+const MOUSE_SENSOR_OPTIONS = { activationConstraint: { distance: 6 } };
 
 export function FilterSidebarContent({
   outlinerFilters,
@@ -1050,7 +1098,8 @@ export function FilterSidebarContent({
     [...pendingMoves.values()].map(({ target }) => target.collectionId),
   );
 
-  const sensors = useSensors(useSensor(MouseSensor, { activationConstraint: { distance: 6 } }));
+  const accessibility = useCollectionDragAccessibility();
+  const sensors = useSensors(useSensor(MouseSensor, MOUSE_SENSOR_OPTIONS));
 
   const sortedTags = useMemo(
     () =>
@@ -1227,6 +1276,7 @@ export function FilterSidebarContent({
   return (
     <Localized>
       <DndContext
+        accessibility={accessibility}
         sensors={navigationOnly ? [] : sensors}
         collisionDetection={pointerWithin}
         onDragStart={handleDragStart}
@@ -1385,24 +1435,18 @@ export function FilterSidebarContent({
                   )
                 ) : (
                   <>
-                    {restoreEnabled && restore.isError && (
-                      <div role="status" className="py-1 text-xs text-muted-foreground">
-                        {t("Could not load this list.")}
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={restore.isFetching}
-                          onClick={() => void restore.refetch()}
-                        >
-                          {t("Retry")}
-                        </Button>
-                      </div>
+                    {restoreEnabled && showLoadError(restore) && (
+                      <TreeLoadError
+                        message={t("Could not restore the collection tree.")}
+                        retry={restore.refetch}
+                        retrying={restore.isFetching}
+                      />
                     )}
-                    {!levelsVisible && roots.isError && (
-                      <PageControls
-                        query={roots}
-                        initial={roots.data === undefined}
-                        label={t("Show more folders")}
+                    {!levelsVisible && showLoadError(roots) && (
+                      <TreeLoadError
+                        message={t("Could not load collections.")}
+                        retry={roots.refetch}
+                        retrying={roots.isFetching}
                       />
                     )}
                     {levelsVisible && (
@@ -1648,7 +1692,7 @@ export function FilterSidebarContent({
                 {dragging.type === "collection" ? (
                   <Folder className="size-4 shrink-0" />
                 ) : dragging.type === "multipart" ? (
-                  <Boxes className="size-4 shrink-0" />
+                  <MultipartSet className="size-4 shrink-0" />
                 ) : (
                   <Box className="size-4 shrink-0" />
                 )}
@@ -1751,6 +1795,7 @@ export function FilterSidebar(props: FilterSidebarProps) {
   }, [desktop, props.collectionsOnly]);
 
   const preferredWidth = pane?.width ?? localWidth;
+  const maximumWidth = pane?.maximumWidth ?? 520;
   const minimumWidth = props.collectionsOnly ? (measuredWidth ?? preferredWidth) : 180;
   const sidebarWidth = Math.max(minimumWidth, preferredWidth);
   const setSidebarWidth = pane?.setWidth ?? setLocalWidth;
@@ -1771,7 +1816,9 @@ export function FilterSidebar(props: FilterSidebarProps) {
     const startX = e.clientX;
     const startWidth = sidebarWidth;
     const onMove = (ev: MouseEvent) => {
-      setSidebarWidth(Math.min(520, Math.max(minimumWidth, startWidth + ev.clientX - startX)));
+      setSidebarWidth(
+        Math.min(maximumWidth, Math.max(minimumWidth, startWidth + ev.clientX - startX)),
+      );
     };
     const onUp = () => {
       document.removeEventListener("mousemove", onMove);
@@ -1946,7 +1993,7 @@ export function FilterSidebar(props: FilterSidebarProps) {
           aria-label={uiText("Resize collections sidebar")}
           aria-orientation="vertical"
           aria-valuemin={minimumWidth}
-          aria-valuemax={520}
+          aria-valuemax={maximumWidth}
           aria-valuenow={sidebarWidth}
           tabIndex={0}
           onMouseDown={handleResizeStart}
@@ -1955,10 +2002,10 @@ export function FilterSidebar(props: FilterSidebarProps) {
             if (event.key === "ArrowLeft") width = sidebarWidth - 16;
             else if (event.key === "ArrowRight") width = sidebarWidth + 16;
             else if (event.key === "Home") width = minimumWidth;
-            else if (event.key === "End") width = 520;
+            else if (event.key === "End") width = maximumWidth;
             else return;
             event.preventDefault();
-            setSidebarWidth(Math.min(520, Math.max(minimumWidth, width)));
+            setSidebarWidth(Math.min(maximumWidth, Math.max(minimumWidth, width)));
           }}
           className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-primary/50 transition-colors z-dropdown focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         />

@@ -18,6 +18,7 @@ import {
 import { cn } from "@/lib/utils";
 import { durationToken } from "@/lib/css-time";
 import { keyboardOverlayOpen } from "@/lib/keyboard-commands";
+import { useLibraryStartup } from "@/lib/library-startup-context";
 import {
   clampInspectorWidth,
   INSPECTOR_WILL_MOVE_EVENT,
@@ -25,13 +26,15 @@ import {
   LIBRARY_INSPECTOR_MAX_WIDTH,
   LIBRARY_INSPECTOR_MIN_WIDTH,
 } from "./use-inspector-motion";
+import { NATIVE_RENDER_LIMIT } from "./library-items-rendering";
 import "./library-items.css";
 
-const NATIVE_RENDER_LIMIT = 120;
 /** Narrowest card a column may hold. Columns share the row's measured width. */
 const CARD_WIDTH = 280;
 const COMPACT_CARD_WIDTH = 280;
 const SINGLE_COLUMN_MAX = 400;
+/** How long after its last scroll event the grid counts as still. */
+const SCROLL_SETTLE_MS = 150;
 
 /** One width scale for collection and Model rows, independent of item count. */
 function preferredCardWidth(compact: boolean) {
@@ -95,6 +98,12 @@ interface LibraryItemsProps<T> {
   preferredInspectorWidth?: number | null;
   /** A production-build comparison can disable the renderer without changing cards or data. */
   virtualize?: boolean;
+  /**
+   * How many items the whole result holds, when the server says. A result that
+   * will outgrow native rendering starts windowed, so it never rebuilds every
+   * card in the middle of a scroll when its later pages arrive.
+   */
+  expectedCount?: number;
   className?: string;
   /** Narrowest card for this list when its cards are wider than model cards. */
   minCardWidth?: number;
@@ -116,6 +125,7 @@ export function LibraryItems<T>({
   compact = false,
   estimateSize = layout === "list" ? 65 : 320,
   virtualize = true,
+  expectedCount = 0,
   className,
   freezeInspectorTracks = false,
   keepCollectionCardWidth = false,
@@ -143,10 +153,11 @@ export function LibraryItems<T>({
     gap: 0,
     docked: false,
   });
+  const startup = useLibraryStartup();
   const [pinned, setPinned] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<string | null>(null);
   const focusedEntry = useRef<{ key: string; index: number } | null>(null);
-  const focusRestore = useRef<{ key: string; index: number } | null>(null);
+  const focusRestore = useRef<{ key: string; index: number; reveal: boolean } | null>(null);
   const restore = useRef<{ key: string; offset: number } | null>(null);
   const readyGeometry = useRef<typeof geometry | null>(null);
   const paneCards = useRef<PaneCardSnapshot | null>(null);
@@ -173,10 +184,12 @@ export function LibraryItems<T>({
     () => (singleRow ? items.slice(0, columns) : items),
     [columns, items, singleRow],
   );
-  // Production-card measurements favor native rows for short loaded snapshots.
-  // Larger snapshots bound their DOM while retaining the same row/card identities.
+  // Native rows suit short snapshots (see NATIVE_RENDER_LIMIT). Larger snapshots
+  // bound their DOM while retaining the same row/card identities.
   const virtual =
-    virtualize && displayedItems.length > NATIVE_RENDER_LIMIT && "ResizeObserver" in globalThis;
+    virtualize &&
+    Math.max(displayedItems.length, singleRow ? 0 : expectedCount) > NATIVE_RENDER_LIMIT &&
+    "ResizeObserver" in globalThis;
   useLayoutEffect(() => {
     if (geometry.width > 0)
       onColumnsChange?.(
@@ -190,6 +203,27 @@ export function LibraryItems<T>({
   const revealedIndex = revealed === null ? -1 : keys.indexOf(revealed);
   const revealedRow = revealedIndex < 0 ? null : Math.floor(revealedIndex / columns);
   const rows = Math.ceil(displayedItems.length / columns);
+  // Unmeasured rows take a measured row's height: a fixed guess well short of
+  // a real card row grew the scroll range and shifted rows whenever windowed
+  // rows were measured for the first time. The estimate is the first row
+  // measured at the current column count and then holds: every unmeasured row
+  // above the reader is placed by it, so an estimate that followed each new
+  // measurement moved them all, and a restored reading anchor with them.
+  const measuredRow = useRef<{ columns: number; size: number } | null>(null);
+  const measureRowHeight = useCallback(
+    (element: Element, entry: ResizeObserverEntry | undefined) => {
+      // CSS lays out adjacent tracks at fractional heights. Rounding each
+      // virtual row moves the reading anchor when overscan replaces the spacer.
+      const size = entry?.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height;
+      const rowColumns = Number(element.getAttribute("data-columns"));
+      if (size > 0 && rowColumns > 0 && measuredRow.current?.columns !== rowColumns)
+        measuredRow.current = { columns: rowColumns, size };
+      return size;
+    },
+    [],
+  );
+  const rowEstimate =
+    measuredRow.current?.columns === columns ? measuredRow.current.size : estimateSize;
   // TanStack exposes mutable measurements; this component opts out of React Compiler above.
   // oxlint-disable-next-line react/incompatible-library -- Virtualizer is consumed only within this uncompiled renderer.
   const virtualizer = useVirtualizer({
@@ -198,15 +232,39 @@ export function LibraryItems<T>({
     initialRect: { width: geometry.width, height: geometry.height },
     initialOffset: () => scrollRef.current?.scrollTop ?? 0,
     getScrollElement: () => scrollRef.current,
-    getItemKey: (row) => keys[row * columns]!,
-    estimateSize: () => estimateSize,
+    // A new key function invalidates measurements for the whole result.
+    getItemKey: useCallback((row: number) => keys[row * columns]!, [keys, columns]),
+    estimateSize: () => rowEstimate,
+    measureElement: measureRowHeight,
     gap,
     scrollMargin: geometry.margin,
-    overscan: 2,
+    // Once the opened view is shown, about a screen of rows each way: a row
+    // mounts, and its images load, before the reader reaches it rather than as
+    // it enters the viewport. Until then one row, so opening a folder renders
+    // and styles only what it shows first.
+    overscan: startup.complete ? Math.max(2, Math.ceil(geometry.height / rowEstimate)) : 1,
     useAnimationFrameWithResizeObserver: true,
+    // A synchronous render inside the scroll handler blocked the compositor's
+    // next frame on every row boundary; React batches this update instead.
+    useFlushSync: false,
     rangeExtractor: useCallback(
       (range) => {
-        const visible = defaultRangeExtractor(range);
+        // The scroll offset still describes the old columns until the layout
+        // effect moves the reading anchor. Render the new window around the
+        // same card immediately, avoiding a detour through unrelated rows.
+        const anchor = layout === "grid" ? restore.current : null;
+        const index = anchor ? keys.indexOf(anchor.key) : -1;
+        const anchorRow = Math.floor(index / columns);
+        const visible = defaultRangeExtractor(
+          index < 0
+            ? range
+            : {
+                ...range,
+                // Virtual counts the gap above a card as part of the preceding row.
+                startIndex: Math.max(0, anchorRow - (anchor && anchor.offset > 0 ? 1 : 0)),
+                endIndex: Math.min(rows - 1, anchorRow + Math.ceil(geometry.height / rowEstimate)),
+              },
+        );
         const retained = [pinnedRow, revealedRow].flatMap((row) =>
           row === null ? [] : [row, Math.max(0, row - 1), Math.min(rows - 1, row + 1)],
         );
@@ -214,9 +272,57 @@ export function LibraryItems<T>({
         // Keep focus/drag alive, including the following row for native Tab traversal.
         return Array.from(new Set([...visible, ...retained])).sort((a, b) => a - b);
       },
-      [pinnedRow, revealedRow, rows],
+      [pinnedRow, revealedRow, rows, keys, columns, layout, geometry.height, rowEstimate],
     ),
   });
+
+  // A card that slides under a still pointer while the grid scrolls is marked
+  // passing and does not answer hover: hover lit each card in turn, lifting
+  // it, reflowing its footer and rendering its preview controls. Marking only
+  // the card the pointer meets restyles that card alone; a mark on the grid
+  // restyled every card's hover targets when scrolling started and stopped.
+  useEffect(() => {
+    const node = root.current;
+    const scroll = scrollRef.current;
+    if (!node || !scroll) return;
+    const passing = new Set<HTMLElement>();
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const still = () => {
+      settle = undefined;
+      for (const card of passing) delete card.dataset.passing;
+      passing.clear();
+    };
+    const scrolled = () => {
+      clearTimeout(settle);
+      settle = setTimeout(still, SCROLL_SETTLE_MS);
+    };
+    // Marked in the document's capture phase, before React's root listener.
+    // React derives the preview's pointer entry from the pointerout of the
+    // element the pointer leaves, so that event marks the card it enters.
+    const met = (event: PointerEvent) => {
+      if (settle === undefined) return;
+      const entered = event.type === "pointerout" ? event.relatedTarget : event.target;
+      if (!(entered instanceof Element) || !node.contains(entered)) return;
+      const card = entered.closest<HTMLElement>(".library-model-card, .library-collection-card");
+      if (!card || passing.has(card)) return;
+      card.dataset.passing = "";
+      passing.add(card);
+    };
+    // Chrome moves hover for the first wheel step before that step's scroll
+    // event, so the wheel itself opens the scrolling window.
+    scroll.addEventListener("wheel", scrolled, { passive: true });
+    scroll.addEventListener("scroll", scrolled, { passive: true });
+    document.addEventListener("pointerout", met, { capture: true });
+    document.addEventListener("pointerover", met, { capture: true });
+    return () => {
+      scroll.removeEventListener("wheel", scrolled);
+      scroll.removeEventListener("scroll", scrolled);
+      document.removeEventListener("pointerout", met, { capture: true });
+      document.removeEventListener("pointerover", met, { capture: true });
+      clearTimeout(settle);
+      still();
+    };
+  }, [scrollRef]);
 
   useLayoutEffect(() => {
     const node = root.current;
@@ -342,22 +448,34 @@ export function LibraryItems<T>({
         // Opening hands focus to the inspector heading. A virtual row remount
         // must not take it back on the following frame.
         if (docked && !previous.docked) focusRestore.current = null;
-        else if (resized && focusedCard?.dataset.libraryKey)
+        else if (resized && focusedCard?.dataset.libraryKey && focused instanceof HTMLElement) {
+          // A focused card can move several rows away from the reading edge on
+          // rotation. Only follow a control the reader had not scrolled past.
+          const bounds = focused.getBoundingClientRect();
+          const top = bounds.top - scroll.getBoundingClientRect().top - (margin - previous.margin);
           focusRestore.current = {
             key: focusedCard.dataset.libraryKey,
             index: Array.from(focusedCard.querySelectorAll("button,a,input,[tabindex]")).indexOf(
-              focused!,
+              focused,
             ),
+            reveal: top < previous.height && top + bounds.height > 0,
           };
+        }
         // Several collection grids can share this scroller. Only the grid at
         // the reading edge can restore an anchor, and the top stays at zero.
         if (resized && !restore.current && scroll.scrollTop > 0) {
           const viewport = scroll.getBoundingClientRect();
-          const grid = node.getBoundingClientRect();
+          // Content above the grid has already reflowed to the new width while
+          // its rows keep their old offsets. Undo that shift, or the card the
+          // reader saw can lose the reading edge to the row above it.
+          const shift = previous.width > 0 ? margin - previous.margin : 0;
+          const at = (bounds: DOMRect) =>
+            new DOMRect(bounds.x, bounds.y - shift, bounds.width, bounds.height);
+          const grid = at(node.getBoundingClientRect());
           if (grid.top <= viewport.top && grid.bottom > viewport.top) {
             // The reading edge can be in the gap between two rows.
             for (const card of node.querySelectorAll<HTMLElement>("[data-library-key]")) {
-              const bounds = card.getBoundingClientRect();
+              const bounds = at(card.getBoundingClientRect());
               if (!cardIsVisible(bounds, viewport)) continue;
               restore.current = {
                 key: card.dataset.libraryKey!,
@@ -486,7 +604,7 @@ export function LibraryItems<T>({
     virtualizer.measure();
     for (const row of root.current?.querySelectorAll<HTMLElement>("[data-index]") ?? [])
       virtualizer.measureElement(row);
-  }, [columns, track, compact, layout, virtual, virtualizer]);
+  }, [columns, track, compact, layout, virtual, virtualizer, rowEstimate]);
 
   useLayoutEffect(() => {
     paintedGrid.current = { columns, track, width: geometry.width, keys };
@@ -585,28 +703,40 @@ export function LibraryItems<T>({
   useLayoutEffect(() => {
     const saved = restore.current;
     if (!saved && !focusRestore.current) return;
-    const index = saved ? keys.indexOf(saved.key) : -1;
-    if (virtual && saved && index >= 0) {
-      setRevealed(saved.key);
-      virtualizer.scrollToIndex(Math.floor(index / columns), { align: "start" });
+    const alignCard = () => {
+      if (!saved) return;
+      const node = root.current?.querySelector<HTMLElement>(
+        `[data-library-key="${CSS.escape(saved.key)}"]`,
+      );
+      const scroll = scrollRef.current;
+      virtualizer.cancelScroll();
+      if (node && scroll)
+        scroll.scrollTop +=
+          node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - saved.offset;
+    };
+    if (virtual && saved) {
+      // The grid already mounted this card. Align it directly before paint:
+      // snapping to the row start first would evict a row at the reading edge.
+      if (layout === "grid") alignCard();
+      else {
+        const index = keys.indexOf(saved.key);
+        if (index >= 0) {
+          setRevealed(saved.key);
+          virtualizer.scrollToIndex(index, { align: "start" });
+        }
+      }
     }
     const frame = requestAnimationFrame(() => {
-      if (saved) {
-        const node = root.current?.querySelector<HTMLElement>(
-          `[data-library-key="${CSS.escape(saved.key)}"]`,
-        );
-        const scroll = scrollRef.current;
-        virtualizer.cancelScroll();
-        if (node && scroll)
-          scroll.scrollTop +=
-            node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - saved.offset;
-      }
+      // Measurements of the new tracks can change the final pixel offset.
+      alignCard();
       const focused = focusRestore.current;
       if (focused) {
-        root.current
+        const control = root.current
           ?.querySelector<HTMLElement>(`[data-library-key="${CSS.escape(focused.key)}"]`)
-          ?.querySelectorAll<HTMLElement>("button,a,input,[tabindex]")
-          [focused.index]?.focus({ preventScroll: true });
+          ?.querySelectorAll<HTMLElement>("button,a,input,[tabindex]")[focused.index];
+        control?.focus({ preventScroll: true });
+        if (focused.reveal)
+          control?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
         focusRestore.current = null;
       }
       restore.current = null;
@@ -663,28 +793,87 @@ export function LibraryItems<T>({
     };
   }, [readingRenderers, readingId, keys, columns, virtual, virtualizer, geometry]);
 
-  // A card's content depends on its item. Column changes reuse the same elements.
-  const contents = useMemo(
-    () => displayedItems.map((item, index) => renderItem(item, index)),
-    [displayedItems, renderItem],
-  );
-  const child = (item: T, index: number) => (
+  // A card's content depends on its item: scrolling and column changes reuse
+  // the same elements. Only the items that render are built, so a long
+  // collection costs its visible rows, not every loaded item, per render.
+  const content = useMemo(() => {
+    const built = new Map<number, ReactNode>();
+    return (index: number) => {
+      if (!built.has(index)) built.set(index, renderItem(displayedItems[index], index));
+      return built.get(index);
+    };
+  }, [displayedItems, renderItem]);
+  const child = (index: number) => (
     <div
-      key={itemKey(item)}
-      data-library-key={itemKey(item)}
+      key={keys[index]}
+      data-library-key={keys[index]}
       data-entry-slot={Math.min(index, 4)}
       className="min-w-0"
     >
-      {contents[index]}
+      {content(index)}
     </div>
   );
-  // Native rendering is one grid: a card keeps its element (and decoded
-  // thumbnail) when the column count changes. Virtual rows are keyed per row.
-  const renderedRows = virtual
-    ? virtualizer.getVirtualItems()
-    : rows > 0
-      ? [{ key: "all", index: 0, start: 0 }]
-      : [];
+  const gridTemplateColumns =
+    columns === 1 ? `minmax(0, ${track}px)` : `repeat(${columns}, ${track}px)`;
+  const renderedRows = virtual ? virtualizer.getVirtualItems() : [];
+  function renderWindow() {
+    // All cards share a parent so rewrapping them preserves their DOM, decoded
+    // images and focus. Let CSS place the cards in order so scrolling never
+    // rewrites their positions. Absolute probes measure the explicit tracks
+    // without taking up space in the grid's auto-placement order.
+    const tracks: string[] = [];
+    const measures: ReactNode[] = [];
+    const cells: ReactNode[] = [];
+    for (const [position, row] of renderedRows.entries()) {
+      const previous = renderedRows[position - 1];
+      if (previous && row.index > previous.index + 1) {
+        // Focus, dragging or anchor restoration can pin a disjoint range.
+        // The grid itself supplies a gap on each side of the omitted rows.
+        tracks.push(`${Math.max(0, row.start - previous.end - 2 * gap)}px`);
+        cells.push(
+          <div key={`gap:${row.index}`} aria-hidden="true" style={{ gridColumn: "1 / -1" }} />,
+        );
+      }
+      const gridRow = tracks.push("auto");
+      measures.push(
+        <div
+          key={row.key}
+          ref={virtualizer.measureElement}
+          data-index={row.index}
+          data-columns={columns}
+          aria-hidden="true"
+          className="pointer-events-none"
+          style={{
+            position: "absolute",
+            inset: 0,
+            gridRow: `${gridRow} / ${gridRow + 1}`,
+            gridColumn: "1 / -1",
+          }}
+        />,
+      );
+      const start = row.index * columns;
+      const end = Math.min(start + columns, displayedItems.length);
+      for (let index = start; index < end; index++) cells.push(child(index));
+    }
+    return (
+      <div
+        className="library-virtual-row"
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          width: "100%",
+          transform: `translateY(${renderedRows[0].start - geometry.margin}px)`,
+          gridTemplateColumns,
+          gridTemplateRows: tracks.join(" "),
+          gap,
+        }}
+      >
+        {measures}
+        {cells}
+      </div>
+    );
+  }
   return (
     <div
       ref={root}
@@ -771,36 +960,38 @@ export function LibraryItems<T>({
         display: "block",
       }}
     >
-      {renderedRows.map((row) => (
-        <div
-          key={row.key}
-          ref={virtual ? virtualizer.measureElement : undefined}
-          data-index={row.index}
-          className={layout === "grid" ? "library-virtual-row" : undefined}
-          style={{
-            position: virtual ? "absolute" : undefined,
-            top: 0,
-            left: 0,
-            width: "100%",
-            transform: virtual ? `translateY(${row.start - geometry.margin}px)` : undefined,
-            // Grid tracks never shrink: while the pane moves, a frozen row is
-            // clipped at the edge instead of every card resizing per frame.
-            gridTemplateColumns:
-              layout === "list"
-                ? `repeat(${columns}, minmax(0, 1fr))`
-                : columns === 1
-                  ? `minmax(0, ${track}px)`
-                  : `repeat(${columns}, ${track}px)`,
-            gap,
-            marginBottom: virtual || row.index === rows - 1 ? undefined : gap,
-          }}
-        >
-          {(virtual
-            ? displayedItems.slice(row.index * columns, (row.index + 1) * columns)
-            : displayedItems
-          ).map((item, index) => child(item, (virtual ? row.index * columns : 0) + index))}
-        </div>
-      ))}
+      {!virtual
+        ? rows > 0 && (
+            <div
+              className={layout === "grid" ? "library-virtual-row" : undefined}
+              style={{
+                gridTemplateColumns: layout === "grid" ? gridTemplateColumns : undefined,
+                gap,
+                marginBottom: rows > 1 ? gap : undefined,
+              }}
+            >
+              {displayedItems.map((_, index) => child(index))}
+            </div>
+          )
+        : layout === "grid"
+          ? renderedRows.length > 0 && renderWindow()
+          : renderedRows.map((row) => (
+              <div
+                key={row.key}
+                ref={virtualizer.measureElement}
+                data-index={row.index}
+                data-columns={columns}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${row.start - geometry.margin}px)`,
+                }}
+              >
+                {child(row.index)}
+              </div>
+            ))}
     </div>
   );
 }

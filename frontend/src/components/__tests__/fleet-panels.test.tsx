@@ -32,8 +32,13 @@ import {
 import { defaultQueryApi, QueryApiProvider, type QueryApi } from "@/lib/queries";
 import { setEventSocketFactory, type EventSocket } from "@/lib/events";
 import { clearLogin, retirePrivateSessionScope } from "@/lib/auth-store";
-import { aMaintenanceLog, aMaintenanceWindow, aPrinter } from "@/test-support/factories";
-import { json, renderApp } from "@/test-support/render";
+import {
+  aMaintenanceLog,
+  aMaintenanceWindow,
+  aPrinter,
+  aSpoolmanStatus,
+} from "@/test-support/factories";
+import { adminSession, memberSession, json, renderApp } from "@/test-support/render";
 import { queryKeys } from "@/lib/query-client";
 import type { FleetSummary, PrinterRead, PrintJobRead } from "@/types";
 
@@ -110,6 +115,7 @@ function makePrinter(overrides: Partial<PrinterRead> = {}): PrinterRead {
       can_list_files: true,
       can_send_gcode: true,
       can_measure_consumption: true,
+      can_import_history: true,
       accepted_print_formats: ["gcode_text"],
       support_level: "stable",
       support_notes: [],
@@ -230,6 +236,109 @@ beforeEach(() => {
 });
 
 describe("FleetQueuePanel", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each([
+    { label: "member", auth: memberSession({ verified: true }) },
+    { label: "unverified administrator", auth: adminSession({ verified: false }) },
+  ])("hides stock review for a $label", async ({ auth }) => {
+    const app = renderApp(<FleetQueuePanel printers={[]} />, {
+      auth,
+      routes: {
+        "GET /api/v1/fleet/queue": json([makeJob()]),
+        "GET /api/v1/fleet/summary": json(makeSummary()),
+      },
+    });
+
+    await screen.findByText("bracket.gcode");
+    expect(screen.queryByRole("button", { name: "Review stock" })).toBeNull();
+    expect(app.requests().filter(({ url }) => url.includes("/spoolman"))).toEqual([]);
+  });
+
+  it("opens stock review from an empty queue on demand", async () => {
+    const user = userEvent.setup();
+    const app = renderApp(<FleetQueuePanel printers={[]} />, {
+      auth: adminSession({ verified: true }),
+      routes: {
+        "GET /api/v1/fleet/queue": json([]),
+        "GET /api/v1/fleet/summary": json(makeSummary()),
+        "GET /api/v1/spoolman": json(aSpoolmanStatus()),
+        "GET /api/v1/spoolman/reservations/queue": json(null, 503),
+      },
+    });
+
+    const review = await screen.findByRole("button", { name: "Review stock" });
+    expect(app.requests().filter(({ url }) => url.includes("/reservations"))).toEqual([]);
+    await user.click(review);
+    await screen.findByRole("dialog", { name: "Review stock" });
+    await waitFor(() =>
+      expect(app.requests().filter(({ url }) => url.includes("/reservations"))).toHaveLength(1),
+    );
+  });
+
+  it("hides stock review when Spoolman is disabled", async () => {
+    const app = renderApp(<FleetQueuePanel printers={[]} />, {
+      auth: adminSession({ verified: true }),
+      routes: {
+        "GET /api/v1/fleet/queue": json([makeJob()]),
+        "GET /api/v1/fleet/summary": json(makeSummary()),
+        "GET /api/v1/spoolman": json(aSpoolmanStatus({ enabled: false })),
+      },
+    });
+
+    await screen.findByText("bracket.gcode");
+    await waitFor(() =>
+      expect(app.requests().some(({ url }) => url.endsWith("/spoolman"))).toBe(true),
+    );
+    expect(screen.queryByRole("button", { name: "Review stock" })).toBeNull();
+    expect(app.requests().filter(({ url }) => url.includes("/reservations"))).toEqual([]);
+  });
+
+  it("opens the held job by exact identity", async () => {
+    const user = userEvent.setup();
+    const app = renderApp(<FleetQueuePanel printers={[]} />, {
+      auth: adminSession({ verified: true }),
+      routes: {
+        "GET /api/v1/fleet/queue": json([{ ...makeJob(), stock_held: true }]),
+        "GET /api/v1/fleet/summary": json(makeSummary()),
+        "GET /api/v1/spoolman": json(aSpoolmanStatus()),
+        "GET /api/v1/spoolman/reservations/queue": json(null, 503),
+      },
+    });
+
+    const action = await screen.findByRole("button", { name: "Review stock for bracket.gcode" });
+    await user.click(action);
+    await waitFor(() =>
+      expect(app.requests()).toContainEqual(
+        expect.objectContaining({ url: "/api/v1/spoolman/reservations/queue?job_id=1" }),
+      ),
+    );
+  });
+
+  it("returns focus to the stock review opener", async () => {
+    const user = userEvent.setup();
+    renderApp(<FleetQueuePanel printers={[]} />, {
+      auth: adminSession({ verified: true }),
+      routes: {
+        "GET /api/v1/fleet/queue": json([]),
+        "GET /api/v1/fleet/summary": json(makeSummary()),
+        "GET /api/v1/spoolman": json(aSpoolmanStatus()),
+        "GET /api/v1/spoolman/reservations/queue": json(null, 503),
+      },
+    });
+
+    const action = await screen.findByRole("button", { name: "Review stock" });
+    await user.click(action);
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(action).toHaveFocus();
+  });
+
+  it("uses a German noun for the queue view group", () => {
+    localStorage.setItem("printstash.locale", "de");
+    renderQueuePanel();
+
+    expect(screen.getByRole("group", { name: "Warteschlangenansicht" })).toBeVisible();
+  });
+
   it("filters jobs from the farm dispatch board", async () => {
     const first = makePrinter();
     const second = makePrinter({ id: 2, name: "Spare" });
@@ -454,6 +563,78 @@ describe("FleetQueuePanel", () => {
     );
   });
 
+  it("keeps an unchanged override out of the queue PATCH", async () => {
+    const job = makeJob({ routing_strategy: "manual", compatibility_policy: "allow_mismatch" });
+    updateJob.mockResolvedValue(job);
+    renderQueuePanel({ jobs: [job] });
+    await userEvent.click(screen.getByRole("button", { name: "Edit bracket.gcode" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save job" }));
+    expect(updateJob).toHaveBeenCalledWith(job.id, { expected_updated_at: job.updated_at });
+  });
+
+  it("uses the original queue edit version on the reviewed PATCH", async () => {
+    const job = makeJob({ plate_index: 2 });
+    const confirmation = "a".repeat(64);
+    let saves = 0;
+    const app = renderApp(<FleetQueuePanel printers={[makePrinter({ id: 2 })]} />, {
+      auth: adminSession({ verified: true }),
+      routes: {
+        "GET /api/v1/fleet/queue": json([job]),
+        "GET /api/v1/fleet/summary": json(makeSummary()),
+        "POST /api/v1/fleet/compatibility": json({
+          file_id: job.file_id,
+          requirements: [],
+          nozzle_diameter_mm: null,
+          printers: [
+            {
+              printer_id: 2,
+              verdict: "mismatch",
+              reasons: ["nozzle_diameter_mismatch"],
+              missing_materials: [],
+              color_advisories: [],
+              compatibility_confirmation: confirmation,
+            },
+          ],
+        }),
+        "PATCH /api/v1/fleet/queue/1": () =>
+          ++saves === 1
+            ? json({ detail: "material_mismatch_confirmation_required" }, 409)
+            : json({ detail: "queue_job_changed" }, 409),
+      },
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Edit bracket.gcode" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit queue job" });
+    await userEvent.selectOptions(within(dialog).getByLabelText("Routing"), "manual");
+    await userEvent.selectOptions(within(dialog).getByLabelText("Printer"), "2");
+    await userEvent.selectOptions(
+      within(dialog).getByLabelText("Material compatibility"),
+      "allow_mismatch",
+    );
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save job" }));
+    await screen.findByRole("dialog", { name: "Print with a known material mismatch?" });
+    expect(saves).toBe(1);
+    expect(
+      JSON.parse(
+        app.requestsWithMethod("POST").find(({ url }) => url.endsWith("/compatibility"))?.body ??
+          "{}",
+      ),
+    ).toEqual({
+      file_id: job.file_id,
+      printer_ids: [2],
+      plate_index: 2,
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Print anyway" }));
+    await waitFor(() => expect(saves).toBe(2));
+    expect(JSON.parse(app.requestsWithMethod("PATCH")[1].body ?? "{}")).toMatchObject({
+      expected_updated_at: job.updated_at,
+      strategy: "manual",
+      printer_id: 2,
+      compatibility_policy: "allow_mismatch",
+      compatibility_confirmation: confirmation,
+    });
+    expect(screen.getByRole("dialog", { name: "Edit queue job" })).toBeVisible();
+  });
+
   it("retrying a failed retryable job calls retryFleetJob", async () => {
     retryJob.mockResolvedValue(makeJob({ id: 9, state: "queued" }));
     renderQueuePanel({
@@ -512,6 +693,29 @@ describe("FleetQueuePanel", () => {
     expect(dialog).toBeInTheDocument();
   });
 
+  it("closes the print-outcome question without recording an answer", async () => {
+    renderQueuePanel({
+      jobs: [
+        makeJob({
+          id: 15,
+          state: "failed",
+          error: "dispatch_outcome_unknown",
+          remote_filename: "unconfirmed.3mf",
+        }),
+      ],
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: "Recent" }));
+    await userEvent.click(screen.getByRole("button", { name: "Resolve print outcome" }));
+    const dialog = screen.getByRole("dialog", { name: "Resolve print outcome" });
+    expect(within(dialog).getByRole("button", { name: "Did not print" })).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Printed" })).toBeVisible();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(screen.getByText("Print outcome unknown")).toBeVisible();
+  });
+
   it("hides stale-job recovery without printer control access", () => {
     renderQueuePanel({
       printers: [
@@ -566,6 +770,38 @@ describe("FleetMaintenancePanel", () => {
     );
     expect(onPrintersChanged).toHaveBeenCalled();
   });
+
+  it.each([
+    ["Manual soft drain", "Auftragszuweisung manuell pausiert"],
+    ["Operator hold after job 1042", "Durch Bedienperson nach Druckauftrag 1042 pausiert"],
+  ])("localizes the generated drain reason %s", (reason, label) => {
+    renderApp(
+      <FleetMaintenancePanel
+        printers={[makePrinter({ drain_mode: true, drain_reason: reason })]}
+        onPrintersChanged={() => {}}
+        deps={maintenanceDeps}
+      />,
+      { locale: "de" },
+    );
+
+    expect(screen.getByText(label)).toBeVisible();
+  });
+
+  it.each(["Open", "Operator hold after job 1042 for service", "Operator hold after job 1042\n"])(
+    "preserves the operator-written drain reason %j",
+    (reason) => {
+      renderApp(
+        <FleetMaintenancePanel
+          printers={[makePrinter({ drain_mode: true, drain_reason: reason })]}
+          onPrintersChanged={() => {}}
+          deps={maintenanceDeps}
+        />,
+        { locale: "de" },
+      );
+
+      expect(screen.getByText(reason.trim()).textContent).toBe(reason);
+    },
+  );
 
   it("resuming a drained printer calls updatePrinterRouting with drain_mode false", async () => {
     updateRouting.mockResolvedValue({});

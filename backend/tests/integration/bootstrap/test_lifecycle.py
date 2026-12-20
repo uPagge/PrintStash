@@ -10,6 +10,7 @@ This starts it for real via Starlette's TestClient context-manager protocol.
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 from io import BytesIO
 from pathlib import Path
@@ -520,7 +521,7 @@ def startup_until_storage_binding(monkeypatch: pytest.MonkeyPatch):
         raise StopAtStorageBinding
 
     monkeypatch.setattr(storage_paths, "validate_runtime_storage_paths", lambda: None)
-    monkeypatch.setattr(lifecycle, "acquire_process_lock", lambda: object())
+    monkeypatch.setattr(lifecycle, "acquire_process_lock", io.StringIO)
     monkeypatch.setattr(lifecycle, "init_db", lambda: None)
     monkeypatch.setattr(lifecycle, "_prepare_storage_for_startup", stop)
 
@@ -564,7 +565,7 @@ class TestLifespan:
         monkeypatch.setattr(
             storage_paths, "validate_runtime_storage_paths", lambda: None
         )
-        monkeypatch.setattr(lifecycle, "acquire_process_lock", lambda: object())
+        monkeypatch.setattr(lifecycle, "acquire_process_lock", io.StringIO)
         monkeypatch.setattr(lifecycle, "init_db", lambda: None)
         monkeypatch.setattr(lifecycle, "inspect_restore_recovery", lambda: False)
         monkeypatch.setattr(
@@ -610,7 +611,7 @@ class TestLifespan:
         monkeypatch.setattr(
             storage_paths, "validate_runtime_storage_paths", lambda: None
         )
-        monkeypatch.setattr(lifecycle, "acquire_process_lock", lambda: object())
+        monkeypatch.setattr(lifecycle, "acquire_process_lock", io.StringIO)
         monkeypatch.setattr(lifecycle, "init_db", lambda: None)
         monkeypatch.setattr(lifecycle, "inspect_restore_recovery", lambda: True)
         monkeypatch.setattr(
@@ -911,11 +912,14 @@ class TestParseCorsOrigins:
 
 class TestUnhandledExceptionHandler:
     @pytest.mark.asyncio
-    async def test_unhandled_exception_handler_logs_traceback_in_debug(
+    @pytest.mark.parametrize("level", ["DEBUG", "INFO"])
+    async def test_logs_the_traceback_at_every_log_level(
         self,
         caplog: pytest.LogCaptureFixture,
+        level: str,
     ) -> None:
-        _overlay["log_level"] = "DEBUG"
+        # A production log at INFO must still say where the request failed.
+        _overlay["log_level"] = level
         try:
             request = _fake_request(path="/boom")
             with caplog.at_level(logging.ERROR, logger=lifecycle.logger.name):
@@ -925,28 +929,7 @@ class TestUnhandledExceptionHandler:
         finally:
             _overlay.pop("log_level", None)
         assert response.status_code == 500
-        # DEBUG branch logs with a traceback (exc_info); confirm it actually ran
-        # logger.exception, not just logger.error.
         assert any(record.exc_info for record in caplog.records)
-
-    @pytest.mark.asyncio
-    async def test_unhandled_exception_handler_logs_summary_outside_debug(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        _overlay["log_level"] = "INFO"
-        try:
-            request = _fake_request(path="/boom")
-            with caplog.at_level(logging.ERROR, logger=lifecycle.logger.name):
-                response = await app_main.unhandled_exception_handler(
-                    request, ValueError("boom")
-                )
-        finally:
-            _overlay.pop("log_level", None)
-        assert response.status_code == 500
-        # Non-debug branch logs the error class name, no traceback.
-        assert not any(record.exc_info for record in caplog.records)
-        assert any("ValueError" in record.getMessage() for record in caplog.records)
 
 
 class TestBindAuditContext:

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Optional, cast
 
-from sqlalchemy import delete, func, literal, or_
+from sqlalchemy import bindparam, delete, func, literal, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
@@ -208,6 +208,28 @@ class Settlement:
     cleaned: bool
 
 
+# Every Job listing and retention window agrees on one total order, so the
+# rows a page shows, the rows its summaries cover, and the rows retention keeps
+# are the same set even when several Jobs share an update timestamp.
+_NEWEST_FIRST = (col(Job.updated_at).desc(), col(Job.id).desc())
+
+
+# Reuse statement shapes, never their answers. A publisher only needs the
+# three authority fields. A caller that mutates the Job still needs the
+# entire row, including a refresh of any copy in its identity map.
+_EXECUTION_ID = col(Job.id) == bindparam("execution_job_id")
+_EXECUTION_FIELDS = select(Job.execution_epoch, Job.attempts, Job.state).where(
+    _EXECUTION_ID
+)
+_LOCK_EXECUTION_FIELDS = _EXECUTION_FIELDS.with_for_update()
+_LOCK_EXECUTION = (
+    select(Job)
+    .where(_EXECUTION_ID)
+    .with_for_update()
+    .execution_options(populate_existing=True)
+)
+
+
 class JobStore:
     """Every read and write of Job rows goes through this one owner."""
 
@@ -391,12 +413,7 @@ class JobStore:
     ) -> Job | None:
         """Lock and validate execution authority in the caller's transaction."""
         begin_write(session, immediate=True)
-        row = session.exec(
-            select(Job)
-            .where(Job.id == job_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).first()
+        row = session.exec(_LOCK_EXECUTION, params={"execution_job_id": job_id}).first()
         if (
             row is None
             or (epoch is not None and row.execution_epoch != epoch)
@@ -408,11 +425,20 @@ class JobStore:
 
     @staticmethod
     def owns_execution(
-        session: Session, job_id: str, *, epoch: str, attempt: int, state: JobState
+        session: Session,
+        job_id: str,
+        *,
+        epoch: str,
+        attempt: int,
+        state: JobState,
+        for_update: bool = False,
     ) -> bool:
-        """Whether this attempt still holds the Job, read without locking it."""
+        """Check the current attempt, optionally fencing it until transaction end."""
+        if for_update:
+            begin_write(session, immediate=True)
         row = session.exec(
-            select(Job.execution_epoch, Job.attempts, Job.state).where(Job.id == job_id)
+            _LOCK_EXECUTION_FIELDS if for_update else _EXECUTION_FIELDS,
+            params={"execution_job_id": job_id},
         ).first()
         return row is not None and tuple(row) == (epoch, attempt, state)
 
@@ -741,6 +767,9 @@ class JobStore:
     ) -> list[JobStatus]:
         """Active Jobs, the most recent terminal ones, and any tracked by id.
 
+        Each is listed with a review manifest's items left out; the whole
+        result is ``get``'s.
+
         A user sees only Jobs they own. An administrator sees user-owned Jobs
         and scheduled backups in Tasks; other system Jobs (no owner) require
         ``include_system`` so high-volume maintenance does not bury Tasks.
@@ -764,13 +793,13 @@ class JobStore:
             active = session.exec(
                 select(Job)
                 .where(*scope, col(Job.state).in_(ACTIVE_JOB_STATES))
-                .order_by(col(Job.updated_at).desc())
+                .order_by(*_NEWEST_FIRST)
                 .limit(1000)
             ).all()
             terminal = session.exec(
                 select(Job)
                 .where(*scope, col(Job.state).in_(TERMINAL_STATES))
-                .order_by(col(Job.updated_at).desc())
+                .order_by(*_NEWEST_FIRST)
                 .limit(terminal_limit)
             ).all()
             tracked = (
@@ -781,10 +810,15 @@ class JobStore:
                 else []
             )
             rows = {row.id: row for row in [*active, *terminal, *tracked]}
-            ordered = sorted(rows.values(), key=lambda r: r.updated_at, reverse=True)
+            ordered = sorted(
+                rows.values(), key=lambda r: (r.updated_at, r.id), reverse=True
+            )
+            from app.modules.ingestion.job_results import listed_result
             from app.modules.ingestion.staging_views import attach_summaries
 
             statuses = [status_of(row) for row in ordered]
+            for status in statuses:
+                status.result = listed_result(status.result)
             selected = select(Job.id).where(
                 *scope,
                 or_(
@@ -792,7 +826,7 @@ class JobStore:
                     col(Job.id).in_(
                         select(Job.id)
                         .where(*scope, col(Job.state).in_(TERMINAL_STATES))
-                        .order_by(col(Job.updated_at).desc())
+                        .order_by(*_NEWEST_FIRST)
                         .limit(terminal_limit)
                     ),
                     col(Job.id).in_(tracked_job_ids),
@@ -813,7 +847,7 @@ class JobStore:
                 .where(
                     Job.state == JobState.FAILED, col(Job.kind).not_in(excluded_kinds)
                 )
-                .order_by(col(Job.updated_at).desc())
+                .order_by(*_NEWEST_FIRST)
                 .limit(limit)
             )
             rows = session.exec(query).all()
@@ -945,7 +979,7 @@ class JobStore:
                 keep = (
                     select(Job.id)
                     .where(col(Job.owner_user_id) == owner)
-                    .order_by(col(Job.updated_at).desc())
+                    .order_by(*_NEWEST_FIRST)
                     .limit(settings.jobs_retention_per_user)
                 )
                 removed += affected(

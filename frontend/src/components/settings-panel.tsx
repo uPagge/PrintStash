@@ -1,11 +1,19 @@
 "use client";
+
+import { StartupSetting } from "@/features/workshop-home/startup-setting";
+import { CameraGrantField } from "@/features/printers/cameras";
 import {
   SETTINGS_SECTION_LABELS,
   settingsSection,
   type SettingsSection,
 } from "@/lib/settings-sections";
-import { SettingsNav, type SettingsNavGroup } from "@/components/settings-nav";
+import {
+  SettingsNav,
+  SettingsSectionsDrawer,
+  type SettingsNavGroup,
+} from "@/components/settings-nav";
 import { SettingsToc } from "@/components/settings-toc";
+import { useSettingsFrame } from "@/components/use-settings-frame";
 import { CardMetricsEditor, ThemeTiles } from "@/components/settings-appearance-parts";
 
 import { useContentReveal } from "@/lib/use-content-reveal";
@@ -21,7 +29,7 @@ import { PreviewAppearanceSettings } from "@/components/preview-appearance-setti
 import { GettingStartedReminder } from "@/components/getting-started-reminder";
 
 import { knownUiText } from "@/lib/locale";
-import { formatNumber, parseApiInstant } from "@/lib/format";
+import { formatNumber, parseApiInstant, parseDecimalInput } from "@/lib/format";
 import { currentLocale } from "@/lib/locale";
 import { uiText } from "@/lib/locale";
 import { setThemeMode, useThemeMode } from "@/lib/theme";
@@ -81,11 +89,12 @@ import {
 } from "@/lib/queries/settings-access";
 import { onAuthChange } from "@/lib/auth-store";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BackupRunHistory } from "@/components/backup-run-history";
 import { CollectionPicker } from "@/components/collection-picker";
 import {
   Bell,
+  Box,
   Boxes,
   Check,
   CircleArrowUp,
@@ -99,6 +108,7 @@ import {
   HardDrive,
   HeartPulse,
   Activity,
+  PlugZap,
   Info,
   Images,
   Copy,
@@ -118,6 +128,7 @@ import {
   RefreshCw,
   ClipboardCheck,
 } from "lucide-react";
+import { MultipartSet } from "@/components/ui/multipart-set";
 import { Printer3D } from "@/components/ui/printer-3d";
 import { FilamentSpool } from "@/components/ui/filament-spool";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -134,6 +145,7 @@ import { TabBar } from "@/components/ui/tabs";
 import { FormField } from "@/components/ui/form-field";
 import { Input, inputClasses } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
+import { BackupDestinationRow } from "@/components/settings-backup-destination";
 import { Localized } from "@/components/ui/localized";
 import { translateUiText } from "@/lib/locale";
 import { cn } from "@/lib/utils";
@@ -151,11 +163,13 @@ import { MakerWorldConnectCard } from "@/components/makerworld-connect-card";
 import { ProviderConnectionsPanel } from "@/components/provider-connections-panel";
 import { NotificationsPanel } from "@/components/notifications-panel";
 import { SpoolmanConnectCard } from "@/components/spoolman-connect-card";
+import { SpoolmanConsumptionReview } from "@/components/spoolman-consumption-review";
 import { McpConnectionCard } from "@/components/mcp-connection-card";
 import { OidcSettingsCard } from "@/components/oidc-settings-card";
 import { AiSearchSettings } from "@/components/ai-search-settings";
 import { PricingTemplatePicker } from "@/components/pricing-templates";
 import { MaintenancePanel } from "@/components/maintenance-panel";
+import { TelemetrySamplingSettingsCard } from "@/components/telemetry-sampling";
 import { TelemetryRetentionSettingsCard } from "@/components/telemetry-retention-settings";
 import { addSampleCollection } from "@/lib/api/config";
 import { BackgroundWorkPanel } from "@/components/background-work-panel";
@@ -173,6 +187,7 @@ import type {
   UnownedS3BackupCandidate,
 } from "@/lib/api";
 import type { ApiKeyAccess, ApiKeyOptions, StorageConnection } from "@/types";
+import { EnergyConnectionsPanel } from "@/features/printers/energy";
 import { useAuth } from "@/lib/auth-context";
 import { usePrinters, useVaultStats, useVaultConfig } from "@/lib/queries";
 import {
@@ -190,7 +205,8 @@ import {
   writeCardMetrics,
 } from "@/lib/card-metrics";
 import { toast } from "@/lib/toast";
-import { localeDefinitions, SUPPORTED_LOCALES, useI18n, type MessageKey } from "@/lib/i18n";
+import { useI18n, type MessageKey } from "@/lib/i18n";
+import { LocaleToggle } from "@/components/locale-toggle";
 import "./settings-panel.css";
 import {
   SettingsCard,
@@ -258,6 +274,7 @@ const SETTINGS_SECTIONS: {
   { id: "libraries", labelKey: SETTINGS_SECTION_LABELS["libraries"], icon: FolderSync },
   { id: "notifications", labelKey: SETTINGS_SECTION_LABELS["notifications"], icon: Bell },
   { id: "sso", labelKey: SETTINGS_SECTION_LABELS["sso"], icon: ShieldCheck },
+  { id: "energy", labelKey: SETTINGS_SECTION_LABELS.energy, icon: PlugZap },
   { id: "spoolman", labelKey: SETTINGS_SECTION_LABELS["spoolman"], icon: FilamentSpool },
   { id: "design", labelKey: SETTINGS_SECTION_LABELS["design"], icon: Palette },
   { id: "previews", labelKey: SETTINGS_SECTION_LABELS["previews"], icon: Images },
@@ -271,7 +288,7 @@ const SETTINGS_GROUPS: { labelKey: MessageKey; ids: SettingsSection[] }[] = [
     ids: ["overview", "access", "storage", "backup", "remote-storage", "maintenance"],
   },
   { labelKey: "Library", ids: ["imports", "libraries", "previews", "ai-search", "pricing"] },
-  { labelKey: "Integrations", ids: ["spoolman", "notifications", "sso"] },
+  { labelKey: "Integrations", ids: ["energy", "spoolman", "notifications", "sso"] },
   { labelKey: "This browser", ids: ["design", "gpu"] },
   { labelKey: "System", ids: ["work", "about"] },
 ];
@@ -290,6 +307,7 @@ const SETTINGS_SUBTITLES = {
   libraries: "settings.subtitle.libraries",
   notifications: "settings.subtitle.notifications",
   sso: "settings.subtitle.sso",
+  energy: "energy.settingsHint",
   spoolman: "settings.subtitle.spoolman",
   design: "settings.subtitle.design",
   previews: "settings.subtitle.previews",
@@ -417,20 +435,13 @@ interface PricingDraft {
   base: EditingBase;
 }
 
-function parsePricingDraft({
-  margin_percent,
-  tax_percent,
-}: PricingDraft["rates"]): PricingRates | null {
-  const margin = Number(margin_percent);
-  const tax = Number(tax_percent);
-  if (
-    !margin_percent.trim() ||
-    !tax_percent.trim() ||
-    !(margin >= 0 && margin <= 99.99) ||
-    !(tax >= 0 && tax <= 100)
-  )
-    return null;
-  return { margin_percent: margin, tax_percent: tax };
+function parsePricingRate(value: string, maximum: number): number | null {
+  const rate = parseDecimalInput(value);
+  return rate !== null && rate <= maximum ? rate : null;
+}
+
+function backupFileCount(count: number | null | undefined): string {
+  return count == null ? "—" : uiText("counts.files", { count });
 }
 
 function parseTrashRetentionDays(value: string): number | null {
@@ -539,6 +550,57 @@ function useDeadlineReached(deadline: string | null): boolean {
   return deadline !== null && reachedDeadline === deadline;
 }
 
+/** The GC plan's name for a Trash row's resource kind. */
+function gcResourceKind(row: TrashRow): string {
+  switch (row.kind) {
+    case "model":
+      return "model";
+    case "multipart":
+      return "multipart_model";
+    case "collection":
+      return "collection";
+  }
+}
+
+/** What a Trash row says under its name: kind, size or contents, and expiry. */
+function trashRowMeta(row: TrashRow): string[] {
+  switch (row.kind) {
+    case "model":
+      return [uiText("counts.files", { count: row.file_count }), formatBytes(row.size_bytes)];
+    case "multipart":
+      return [
+        uiText("multipart.trashLabel"),
+        uiText("multipart.partsCount", { count: row.part_count }),
+      ];
+    case "collection":
+      return [
+        uiText("trash.collectionLabel"),
+        row.parent_path
+          ? uiText("trash.collectionIn", { value1: row.parent_path })
+          : uiText("trash.collectionAtRoot"),
+        ...(row.descendant_count > 0
+          ? [
+              uiText("trash.subfolderCount", {
+                value1: String(row.descendant_count),
+                count: row.descendant_count,
+              }),
+            ]
+          : []),
+      ];
+  }
+}
+
+function trashRowSelectLabel(row: TrashRow): string {
+  switch (row.kind) {
+    case "model":
+      return uiText("Select deleted model {value1}", { value1: row.name });
+    case "multipart":
+      return uiText("multipart.selectTrashed", { value1: row.name });
+    case "collection":
+      return uiText("trash.selectCollection", { value1: row.name });
+  }
+}
+
 function gcCandidateName(kind: string, id: number): string {
   switch (kind) {
     case "model":
@@ -588,10 +650,14 @@ export function SettingsPanel() {
   useUiLocale();
   const { user } = useAuth();
   const [addingSamples, setAddingSamples] = useState(false);
-  const { locale, setLocale, t } = useI18n();
+  const { locale, t } = useI18n();
   const themeMode = useThemeMode();
   const [storageTab, setStorageTab] = useState<"location" | "usage" | "cache">("location");
   const [migrationOpen, setMigrationOpen] = useState(false);
+  const migrationTrigger = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (migrationOpen) migrationTrigger.current?.scrollIntoView({ block: "start" });
+  }, [migrationOpen]);
   const [spoolmanActionHost, setSpoolmanActionHost] = useState<HTMLDivElement | null>(null);
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -601,23 +667,20 @@ export function SettingsPanel() {
   // deep link, back button, and replace.
   const activeSection = settingsSection(searchParams.get("section"));
   const sectionMotion = useContentReveal<HTMLElement>(activeSection, { scroll: "self" });
+  const frame = useSettingsFrame(
+    activeSection,
+    searchParams.get("ai-view"),
+    searchParams.get("server"),
+  );
   const trashPage = activeSection === "trash";
-  const settingsTabsRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const tabs = settingsTabsRef.current?.querySelector<HTMLElement>('[role="tablist"]');
-    const selected = tabs?.querySelector<HTMLElement>('[data-active="true"]');
-    if (tabs && selected) {
-      tabs.scrollLeft = selected.offsetLeft - (tabs.clientWidth - selected.clientWidth) / 2;
-    }
-  }, [activeSection, user?.is_superuser]);
   const client = useQueryClient();
   const computeRead = useQuery({
     ...settingsComputeOptions(),
     enabled: !!user?.is_superuser && activeSection === "gpu",
   });
-  const healthRead = useQuery({ ...settingsHealthOptions(), enabled: !!user?.is_superuser });
-  const releaseRead = useQuery({ ...settingsReleaseOptions(), enabled: !!user?.is_superuser });
+  const showHealth = !!user?.is_superuser && !trashPage;
+  const healthRead = useQuery({ ...settingsHealthOptions(), enabled: showHealth });
+  const releaseRead = useQuery({ ...settingsReleaseOptions(), enabled: showHealth });
   const health =
     user?.is_superuser && !(healthRead.isError && accessDenied(healthRead.error))
       ? (healthRead.data ?? null)
@@ -629,7 +692,7 @@ export function SettingsPanel() {
   const releaseChecking = releaseRead.isFetching;
   // Vault totals refresh automatically when models change (model writes
   // invalidate queryKeys.vaultStats), so no manual refetch on this screen.
-  const stats = useVaultStats().data ?? null;
+  const stats = useVaultStats(activeSection === "overview").data ?? null;
   const [exporting, setExporting] = useState<"json" | "csv" | null>(null);
   const [archiveBusy, setArchiveBusy] = useState<"export" | "import" | null>(null);
   const apiKeysQuery = useQuery({
@@ -812,13 +875,12 @@ export function SettingsPanel() {
     margin_percent: String(remoteConfigData?.pricing_defaults?.margin_percent ?? 0),
     tax_percent: String(remoteConfigData?.pricing_defaults?.tax_percent ?? 0),
   };
-  const parsedPricing = parsePricingDraft(pricingRates);
-  const marginInvalid =
-    pricingRates.margin_percent !== "" &&
-    !(Number(pricingRates.margin_percent) >= 0 && Number(pricingRates.margin_percent) <= 99.99);
-  const taxInvalid =
-    pricingRates.tax_percent !== "" &&
-    !(Number(pricingRates.tax_percent) >= 0 && Number(pricingRates.tax_percent) <= 100);
+  const margin = parsePricingRate(pricingRates.margin_percent, 99.99);
+  const tax = parsePricingRate(pricingRates.tax_percent, 100);
+  const parsedPricing =
+    margin === null || tax === null ? null : { margin_percent: margin, tax_percent: tax };
+  const marginInvalid = pricingRates.margin_percent !== "" && margin === null;
+  const taxInvalid = pricingRates.tax_percent !== "" && tax === null;
   const pricingDisabled = !remoteConfigData || remoteConfig.isError || preferenceCommand.blocked;
   const selectedPreviewMode =
     preferenceIntent?.kind === "multi-angle"
@@ -925,6 +987,14 @@ export function SettingsPanel() {
   const manualLocalBackupEnabled = backupPolicy.values?.manual_local_backup_enabled ?? true;
   const automaticLocalBackupEnabled = backupPolicy.values?.automatic_local_backup_enabled ?? true;
   const [backupPolicyBusy, setBackupPolicyBusy] = useState(false);
+  const backupDestinationsDisabled =
+    !user?.is_superuser ||
+    backupPolicyBusy ||
+    backupConnectionCommand.blocked ||
+    backupsLoading ||
+    backupConfigUnavailable ||
+    backupConnectionRead.isError ||
+    !backupConnectionRead.data;
   const [restoreTarget, setRestoreTarget] = useState<BackupMeta | null>(null);
   const [deleteBackupTarget, setDeleteBackupTarget] = useState<BackupMeta | null>(null);
   const [adoptTarget, setAdoptTarget] = useState<UnownedBackupCandidate | null>(null);
@@ -991,7 +1061,7 @@ export function SettingsPanel() {
   }, []);
   const visibleSettingsSections = SETTINGS_SECTIONS.filter(
     (section) =>
-      !["sso", "maintenance", "work", "ai-search", "pricing"].includes(section.id) ||
+      !["sso", "maintenance", "work", "ai-search", "pricing", "energy"].includes(section.id) ||
       user?.is_superuser,
   );
 
@@ -1000,7 +1070,7 @@ export function SettingsPanel() {
       const section = visibleSettingsSections.find((item) => item.id === id);
       return section ? [{ id: section.id, label: t(section.labelKey), icon: section.icon }] : [];
     });
-    return sections.length ? [{ label: uiText(group.labelKey), sections }] : [];
+    return sections.length ? [{ id: group.labelKey, label: uiText(group.labelKey), sections }] : [];
   });
 
   function changeSection(section: SettingsSection) {
@@ -1008,6 +1078,8 @@ export function SettingsPanel() {
     if (section === "overview") params.delete("section");
     else params.set("section", section);
     params.delete("view");
+    params.delete("ai-view");
+    params.delete("server");
     const query = params.toString();
     router.replace(query ? `/settings?${query}` : "/settings");
   }
@@ -1308,12 +1380,7 @@ export function SettingsPanel() {
       });
       if (meta.outcome === "partial") toast.warning(t("settings.backupPartialNotice"));
       else
-        toast.success(
-          uiText("Backup created — {value1} files, {value2} MB", {
-            value1: String(meta.file_count),
-            value2: mb,
-          }),
-        );
+        toast.success(uiText("settings.backupCreatedFiles", { count: meta.file_count, size: mb }));
     } catch (error) {
       if (accountCurrent(session)) toast.error(error);
     } finally {
@@ -1328,9 +1395,7 @@ export function SettingsPanel() {
       const receipt = await backupCommand.run({ kind: "upload", session, file });
       if (!accountCurrent(session)) return;
       if (receipt.kind !== "saved") throw new Error("Expected an uploaded backup receipt");
-      toast.success(
-        uiText("Backup uploaded — {value1} files", { value1: String(receipt.backup.file_count) }),
-      );
+      toast.success(uiText("settings.backupUploadedFiles", { count: receipt.backup.file_count }));
     } catch (error) {
       if (accountCurrent(session)) toast.error(error);
     } finally {
@@ -1459,9 +1524,7 @@ export function SettingsPanel() {
       if (!accountCurrent(session)) return;
       if (receipt.kind !== "restored") throw new Error("Expected a restored backup receipt");
       toast.success(
-        uiText("Backup restored — {value1} files", {
-          value1: String(receipt.result.restored_files),
-        }),
+        uiText("settings.backupRestoredFiles", { count: receipt.result.restored_files }),
       );
       setRestoreTarget(null);
       window.setTimeout(() => {
@@ -1933,7 +1996,13 @@ export function SettingsPanel() {
       await trashCommand.run({ kind: "restore", target, session });
       if (accountCurrent(session))
         toast.success(
-          uiText(target.kind === "multipart" ? "multipart.restored" : "Model restored."),
+          uiText(
+            target.kind === "multipart"
+              ? "multipart.restored"
+              : target.kind === "collection"
+                ? "trash.collectionRestored"
+                : "Model restored.",
+          ),
         );
     } catch (error) {
       if (accountCurrent(session)) toast.error(error);
@@ -2126,7 +2195,7 @@ export function SettingsPanel() {
         return uiText("Models");
       },
       value: stats ? `${stats.model_count}` : "...",
-      desc: "Live library entries",
+      desc: uiText("Live library entries"),
       icon: Boxes,
     },
     {
@@ -2147,7 +2216,7 @@ export function SettingsPanel() {
       value: stats ? formatBytes(stats.storage.total_size_bytes) : "...",
       desc: stats
         ? uiText("{value1} stored objects", { value1: String(stats.storage.object_count) })
-        : "Backend usage",
+        : uiText("Backend usage"),
       icon: HardDrive,
     },
     {
@@ -2155,7 +2224,7 @@ export function SettingsPanel() {
         return uiText("Printers");
       },
       value: stats ? `${stats.printer_count}` : "...",
-      desc: "Configured devices",
+      desc: uiText("Configured devices"),
       icon: Printer3D,
     },
   ];
@@ -2325,8 +2394,7 @@ export function SettingsPanel() {
                     const row = trashItems.find(
                       (item) =>
                         item.id === candidate.resource_id &&
-                        (item.kind === "multipart" ? "multipart_model" : "model") ===
-                          candidate.resource_kind,
+                        gcResourceKind(item) === candidate.resource_kind,
                     );
                     return (
                       <li
@@ -2602,7 +2670,7 @@ export function SettingsPanel() {
           ) : trashItems.length === 0 ? (
             <SettingsEmptyRow className="px-5">
               <strong className="font-medium text-foreground">{uiText("Trash is empty.")}</strong>{" "}
-              {uiText("Deleted models wait here until the retention window ends.")}
+              {uiText("trash.emptyHelp")}
             </SettingsEmptyRow>
           ) : (
             trashItems.map((item) => (
@@ -2614,31 +2682,25 @@ export function SettingsPanel() {
                   checked={trashSelection.has(trashRowKey(item))}
                   onChange={() => toggleTrashItem(trashRowKey(item))}
                   disabled={trashBusy !== null}
-                  ariaLabel={uiText(
-                    item.kind === "multipart"
-                      ? "multipart.selectTrashed"
-                      : "Select deleted model {value1}",
-                    {
-                      value1: String(item.name),
-                    },
-                  )}
+                  ariaLabel={trashRowSelectLabel(item)}
                 />
                 <div
                   aria-hidden
                   className="flex size-12 items-center justify-center rounded-md border border-border bg-muted text-muted-foreground"
                 >
-                  <Boxes className="h-5 w-5" />
+                  {item.kind === "collection" ? (
+                    <Folder className="h-5 w-5" />
+                  ) : item.kind === "multipart" ? (
+                    <MultipartSet className="h-5 w-5" />
+                  ) : (
+                    <Box className="h-5 w-5" />
+                  )}
                 </div>
                 <div className="min-w-0">
                   <p className="settings-list-title break-words">{item.name}</p>
                   <p className="settings-list-meta">
                     {[
-                      item.kind === "multipart"
-                        ? uiText("multipart.trashLabel")
-                        : uiText("counts.files", { count: item.file_count }),
-                      item.kind === "multipart"
-                        ? uiText("multipart.partsCount", { count: item.part_count })
-                        : formatBytes(item.size_bytes),
+                      ...trashRowMeta(item),
                       item.expires_at
                         ? uiText("Deleted {value1} · Expires {value2}", {
                             value1: String(formatDate(item.deleted_at)),
@@ -2680,7 +2742,7 @@ export function SettingsPanel() {
 
   return (
     <Localized>
-      <div className="settings-frame">
+      <div ref={frame} className="settings-frame">
         <ConfirmModal
           open={revokeKeyId !== null}
           onClose={() => setRevokeKeyId(null)}
@@ -2722,7 +2784,9 @@ export function SettingsPanel() {
               ? uiText(
                   purgeTarget?.kind === "multipart"
                     ? "multipart.purgeHelp"
-                    : "This will delete the model and all its files immediately. This cannot be undone.",
+                    : purgeTarget?.kind === "collection"
+                      ? "trash.collectionPurgeHelp"
+                      : "This will delete the model and all its files immediately. This cannot be undone.",
                 )
               : t("storage.catalogOnly")
           }
@@ -2748,9 +2812,11 @@ export function SettingsPanel() {
           description={
             (trashOperations?.physical_delete.allowed ?? trashStorageTier === "verified")
               ? uiText(
-                  selectedTrash.some((row) => row.kind === "multipart")
-                    ? "multipart.purgeMixedHelp"
-                    : "This will delete the selected models and all their files immediately. This cannot be undone.",
+                  selectedTrash.some((row) => row.kind === "collection")
+                    ? "trash.purgeSelectedHelp"
+                    : selectedTrash.some((row) => row.kind === "multipart")
+                      ? "multipart.purgeMixedHelp"
+                      : "This will delete the selected models and all their files immediately. This cannot be undone.",
                 )
               : t("storage.catalogOnly")
           }
@@ -2815,7 +2881,7 @@ export function SettingsPanel() {
             adoptTarget
               ? t("settings.backupLegacyConfirmDescription", {
                   filename: adoptTarget.filename,
-                  files: String(adoptTarget.file_count),
+                  files: backupFileCount(adoptTarget.file_count),
                   size: formatBytes(adoptTarget.size_bytes),
                 })
               : ""
@@ -2906,24 +2972,33 @@ export function SettingsPanel() {
         />
 
         {!trashPage && (
-          <div ref={settingsTabsRef} className="border-b border-border pb-3 lg:hidden">
+          <div className="settings-section-picker flex items-center gap-2 border-b border-border pb-3 @min-[56rem]/page:hidden">
+            <SettingsSectionsDrawer
+              groups={settingsNavGroups}
+              active={activeSection}
+              onChange={(id) => changeSection(settingsSection(id))}
+            />
             <TabBar
+              label={uiText("Settings sections")}
               tabs={visibleSettingsSections.map((section) => {
                 const Icon = section.icon;
                 return {
                   key: section.id,
                   label: (
                     <>
-                      <Icon className="h-4 w-4" />
-                      {t(section.labelKey)}
+                      <Icon
+                        className="hidden size-4 shrink-0 @min-[32rem]/page:block"
+                        aria-hidden
+                      />
+                      <span className="min-w-min text-balance">{t(section.labelKey)}</span>
                     </>
                   ),
                 };
               })}
               active={activeSection}
               onChange={changeSection}
-              className="gap-1 overflow-x-auto"
-              tabClassName="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-md px-3 py-2 text-sm font-medium text-muted-foreground transition-[color,background-color,transform] duration-press active:scale-[0.99] hover:bg-popover-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+              className="min-w-0 flex-1 snap-x snap-mandatory overflow-x-auto [mask-image:none] [scrollbar-width:none]"
+              tabClassName="inline-flex min-h-10 min-w-min shrink-0 basis-1/2 snap-start items-center justify-center gap-1.5 rounded-md px-1 py-1 text-field font-medium text-muted-foreground hover:bg-popover-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset @min-[30rem]/page:basis-1/3 @min-[42rem]/page:basis-1/4"
               activeTabClassName="bg-accent text-accent-foreground"
               showIndicator={false}
             />
@@ -2934,7 +3009,7 @@ export function SettingsPanel() {
           className={
             trashPage
               ? "settings-layout settings-layout-single flex flex-col"
-              : "settings-layout flex flex-col lg:grid lg:grid-cols-[14.5rem_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:gap-8 xl:grid-cols-[14.5rem_minmax(0,1fr)_10.5rem]"
+              : "settings-layout flex flex-col @min-[56rem]/page:grid @min-[56rem]/page:grid-cols-[14.5rem_minmax(0,1fr)] @min-[56rem]/page:grid-rows-[minmax(0,1fr)] @min-[56rem]/page:gap-8 @min-[70rem]/page:grid-cols-[14.5rem_minmax(0,1fr)_10.5rem]"
           }
         >
           {!trashPage && (
@@ -3017,14 +3092,14 @@ export function SettingsPanel() {
                 </div>
               )}
 
-            {activeSection !== "trash" && user?.is_superuser && healthRead.isError && (
+            {showHealth && healthRead.isError && (
               <ErrorState
                 message={uiText("settings.healthLoadFailed")}
                 retryLabel={uiText("Retry health check")}
                 onRetry={() => void healthRead.refetch()}
               />
             )}
-            {activeSection !== "trash" && user?.is_superuser && releaseRead.isError && (
+            {showHealth && releaseRead.isError && (
               <ErrorState
                 message={uiText("settings.releaseLoadFailed")}
                 retryLabel={uiText("Retry update check")}
@@ -3102,15 +3177,18 @@ export function SettingsPanel() {
                     </SettingsNotice>
                   )}
                 <div className="space-y-6">
-                  <div className="grid grid-cols-2 gap-y-4 rounded-lg border border-border bg-card p-4 sm:p-5 lg:grid-cols-4">
+                  <div className="grid grid-cols-2 gap-y-4 rounded-lg border border-border bg-card p-4 sm:p-5 @min-[40rem]:grid-cols-4">
                     {kpiItems.map((item) => (
                       <div
                         key={item.label}
-                        className="min-w-0 border-l border-border px-4 first:border-l-0 first:pl-0 max-lg:odd:border-l-0 max-lg:odd:pl-0"
+                        className="min-w-0 border-l border-border px-4 first:border-l-0 first:pl-0 @max-[40rem]:odd:border-l-0 @max-[40rem]:odd:pl-0"
                       >
                         <p className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
                           {item.label}
-                          <item.icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                          <item.icon
+                            className="hidden h-3.5 w-3.5 shrink-0 @min-[20rem]:block"
+                            aria-hidden
+                          />
                         </p>
                         <p className="mt-1 break-words text-2xl font-semibold text-foreground">
                           {item.value}
@@ -3183,7 +3261,7 @@ export function SettingsPanel() {
                                       })
                                     : remoteConfigData.automatic_backups_enabled
                                       ? t("Unavailable")
-                                      : t("Disabled")}
+                                      : t("Off")}
                             </dd>
                           </div>
                           <div>
@@ -4105,7 +4183,14 @@ export function SettingsPanel() {
                           {uiText("Save")}
                         </button>
                       </div>
-                      <dl className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                      {printerAccessUserId && accessPrinterId && (
+                        <CameraGrantField
+                          key={`${accessPrinterId}:${printerAccessUserId}`}
+                          printer={Number(accessPrinterId)}
+                          user={Number(printerAccessUserId)}
+                        />
+                      )}
+                      <dl className="grid gap-2 @min-[32rem]:grid-cols-2 @min-[60rem]:grid-cols-4">
                         {[
                           {
                             key: "view",
@@ -4255,7 +4340,7 @@ export function SettingsPanel() {
                       </p>
                     ) : (
                       <>
-                        <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+                        <div className="grid gap-2 @min-[40rem]:grid-cols-[repeat(3,minmax(0,1fr))_auto] @min-[40rem]:items-end">
                           <FormField htmlFor="api-key-name" label={uiText("Key name")}>
                             <Input
                               id="api-key-name"
@@ -4459,6 +4544,7 @@ export function SettingsPanel() {
                         <Button
                           variant="outline"
                           size="sm"
+                          ref={migrationTrigger}
                           aria-expanded={migrationOpen}
                           onClick={() => setMigrationOpen((open) => !open)}
                         >
@@ -4740,124 +4826,63 @@ export function SettingsPanel() {
                       </label>
                     </div>
 
-                    <div className="overflow-hidden">
-                      <div className="grid grid-cols-[minmax(0,1fr)_5.5rem_5.5rem] gap-2 border-b py-2 text-xs text-muted-foreground">
+                    <div className="@container/destinations">
+                      <div className="hidden grid-cols-[minmax(0,1fr)_5.5rem_5.5rem] gap-2 border-b py-2 text-xs text-muted-foreground @min-[21rem]/destinations:grid">
                         <span>{t("settings.backupDestination")}</span>
                         <span className="text-center">{t("settings.backupManualColumn")}</span>
                         <span className="text-center">{t("settings.backupAutomaticColumn")}</span>
                       </div>
                       <div className="divide-y divide-border">
-                        <div className="grid grid-cols-[minmax(0,1fr)_5.5rem_5.5rem] items-center gap-2 py-3">
-                          <div className="min-w-0">
-                            <p className="text-sm font-medium text-foreground">
-                              {t("settings.backupLocalDestination")}
-                            </p>
-                            <p className="text-xs text-muted-foreground">
-                              {t("settings.backupLocalRequired")}
-                            </p>
-                          </div>
-                          <div className="flex justify-center">
-                            <Checkbox
-                              checked={manualLocalBackupEnabled}
-                              onChange={(value) =>
-                                backupPolicy.edit("manual_local_backup_enabled", value)
-                              }
-                              ariaLabel={t("settings.backupLocalManual")}
-                              disabled={
-                                !user?.is_superuser ||
-                                backupPolicyBusy ||
-                                backupConnectionCommand.blocked ||
-                                backupsLoading ||
-                                backupConfigUnavailable ||
-                                backupConnectionRead.isError ||
-                                !backupConnectionRead.data
-                              }
-                            />
-                          </div>
-                          <div className="flex justify-center">
-                            <Checkbox
-                              checked={automaticLocalBackupEnabled}
-                              onChange={(value) =>
-                                backupPolicy.edit("automatic_local_backup_enabled", value)
-                              }
-                              ariaLabel={t("settings.backupLocalAutomatic")}
-                              disabled={
-                                !user?.is_superuser ||
-                                backupPolicyBusy ||
-                                backupConnectionCommand.blocked ||
-                                backupsLoading ||
-                                backupConfigUnavailable ||
-                                backupConnectionRead.isError ||
-                                !backupConnectionRead.data
-                              }
-                            />
-                          </div>
-                        </div>
+                        <BackupDestinationRow
+                          name={t("settings.backupLocalDestination")}
+                          description={t("settings.backupLocalRequired")}
+                          disabled={backupDestinationsDisabled}
+                          manual={{
+                            checked: manualLocalBackupEnabled,
+                            onChange: (value) =>
+                              backupPolicy.edit("manual_local_backup_enabled", value),
+                            ariaLabel: t("settings.backupLocalManual"),
+                          }}
+                          automatic={{
+                            checked: automaticLocalBackupEnabled,
+                            onChange: (value) =>
+                              backupPolicy.edit("automatic_local_backup_enabled", value),
+                            ariaLabel: t("settings.backupLocalAutomatic"),
+                          }}
+                        />
                         {backupConnections.map((connection) => (
-                          <div
+                          <BackupDestinationRow
                             key={connection.id}
-                            className="grid grid-cols-[minmax(0,1fr)_5.5rem_5.5rem] items-center gap-2 py-3"
-                          >
-                            <div className="min-w-0">
-                              <p className="truncate text-sm font-medium text-foreground">
-                                {connection.name}
-                              </p>
-                              <p className="text-xs text-muted-foreground">
-                                {connection.kind}
-                                {!connection.enabled
-                                  ? ` · ${t("settings.backupDestinationPaused")}`
-                                  : ""}
-                              </p>
-                            </div>
-                            <div className="flex justify-center">
-                              <Checkbox
-                                checked={connection.manual_backup_enabled}
-                                onChange={(value) =>
-                                  setBackupConnectionSelection(
-                                    connection.id,
-                                    "manual_backup_enabled",
-                                    value,
-                                  )
-                                }
-                                ariaLabel={t("settings.backupUseManual", {
-                                  name: connection.name,
-                                })}
-                                disabled={
-                                  !user?.is_superuser ||
-                                  backupPolicyBusy ||
-                                  backupConnectionCommand.blocked ||
-                                  backupsLoading ||
-                                  backupConfigUnavailable ||
-                                  backupConnectionRead.isError ||
-                                  !backupConnectionRead.data
-                                }
-                              />
-                            </div>
-                            <div className="flex justify-center">
-                              <Checkbox
-                                checked={connection.automatic_backup_enabled}
-                                onChange={(value) =>
-                                  setBackupConnectionSelection(
-                                    connection.id,
-                                    "automatic_backup_enabled",
-                                    value,
-                                  )
-                                }
-                                ariaLabel={t("settings.backupUseAutomatic", {
-                                  name: connection.name,
-                                })}
-                                disabled={
-                                  !user?.is_superuser ||
-                                  backupPolicyBusy ||
-                                  backupConnectionCommand.blocked ||
-                                  backupsLoading ||
-                                  backupConfigUnavailable ||
-                                  backupConnectionRead.isError ||
-                                  !backupConnectionRead.data
-                                }
-                              />
-                            </div>
-                          </div>
+                            name={connection.name}
+                            description={
+                              connection.enabled
+                                ? connection.kind
+                                : `${connection.kind} · ${t("settings.backupDestinationPaused")}`
+                            }
+                            disabled={backupDestinationsDisabled}
+                            manual={{
+                              checked: connection.manual_backup_enabled,
+                              onChange: (value) =>
+                                setBackupConnectionSelection(
+                                  connection.id,
+                                  "manual_backup_enabled",
+                                  value,
+                                ),
+                              ariaLabel: t("settings.backupUseManual", { name: connection.name }),
+                            }}
+                            automatic={{
+                              checked: connection.automatic_backup_enabled,
+                              onChange: (value) =>
+                                setBackupConnectionSelection(
+                                  connection.id,
+                                  "automatic_backup_enabled",
+                                  value,
+                                ),
+                              ariaLabel: t("settings.backupUseAutomatic", {
+                                name: connection.name,
+                              }),
+                            }}
+                          />
                         ))}
                         {backupConnections.length === 0 ? (
                           <SettingsEmptyRow>
@@ -5017,11 +5042,11 @@ export function SettingsPanel() {
                                     {candidate.filename}
                                   </p>
                                   <p className="mt-1 text-xs text-muted-foreground">
-                                    {uiText("{value1} files · {value2} · v{value3} · {value4}", {
-                                      value1: String(candidate.file_count ?? ""),
-                                      value2: String(formatBytes(candidate.size_bytes) ?? ""),
-                                      value3: String(candidate.app_version ?? ""),
-                                      value4: String(formatDate(candidate.created_at) ?? ""),
+                                    {t("settings.backupLegacySummary", {
+                                      files: backupFileCount(candidate.file_count),
+                                      size: formatBytes(candidate.size_bytes),
+                                      version: candidate.app_version ?? "",
+                                      date: formatDate(candidate.created_at),
                                     })}
                                   </p>
                                 </div>
@@ -5067,14 +5092,13 @@ export function SettingsPanel() {
                                     })}
                                   </p>
                                   <p className="mt-1 text-xs text-muted-foreground">
-                                    {uiText("{value1} · {value2} files · {value3} · v{value4}", {
-                                      value1: String(
-                                        t("settings.backupPrefix", { prefix: candidate.prefix }) ??
-                                          "",
-                                      ),
-                                      value2: String(candidate.file_count ?? ""),
-                                      value3: String(formatBytes(candidate.size_bytes) ?? ""),
-                                      value4: String(candidate.app_version ?? ""),
+                                    {t("settings.backupS3Summary", {
+                                      prefix: t("settings.backupPrefix", {
+                                        prefix: candidate.prefix,
+                                      }),
+                                      files: backupFileCount(candidate.file_count),
+                                      size: formatBytes(candidate.size_bytes),
+                                      version: candidate.app_version ?? "",
                                     })}
                                   </p>
                                   {candidate.candidate_kind && (
@@ -5218,10 +5242,10 @@ export function SettingsPanel() {
                                 </p>
                               )}
                               <p className="mt-1 text-xs text-muted-foreground">
-                                {uiText("{value1} files · {value2} · {value3}", {
-                                  value1: String(backup.file_count ?? ""),
-                                  value2: String(formatBytes(backup.size_bytes) ?? ""),
-                                  value3: String(backup.location ?? ""),
+                                {t("settings.backupSourceSummary", {
+                                  files: backupFileCount(backup.file_count),
+                                  size: formatBytes(backup.size_bytes),
+                                  location: backup.location ?? "",
                                 })}
                               </p>
                               {backup.operations &&
@@ -5335,7 +5359,7 @@ export function SettingsPanel() {
                     "Each connection can serve library sources, backup replicas, or both.",
                   )}
                 >
-                  <ul className="grid gap-3 py-4 sm:grid-cols-2">
+                  <ul className="grid gap-3 py-4 @min-[32rem]:grid-cols-2">
                     {[
                       {
                         key: "s3",
@@ -5482,22 +5506,22 @@ export function SettingsPanel() {
                     void savePricingDefaults();
                   }}
                 >
-                  <fieldset disabled={pricingDisabled} className="grid gap-4 sm:grid-cols-2">
+                  <fieldset
+                    disabled={pricingDisabled}
+                    className="grid gap-4 @min-[32rem]:grid-cols-2"
+                  >
                     <FormField
                       label={uiText("Default profit margin (%)")}
                       hint={uiText("Profit as a share of the price before tax.")}
                       error={marginInvalid ? uiText("Enter a margin from 0 to 99.99.") : undefined}
                     >
                       <Input
-                        type="number"
+                        inputMode="decimal"
                         value={pricingRates.margin_percent}
                         aria-invalid={marginInvalid || undefined}
                         onChange={(event) =>
                           updatePricingDraft("margin_percent", event.target.value)
                         }
-                        min={0}
-                        max={99.99}
-                        step="any"
                         required
                       />
                     </FormField>
@@ -5507,13 +5531,10 @@ export function SettingsPanel() {
                       error={taxInvalid ? uiText("Enter a tax rate from 0 to 100.") : undefined}
                     >
                       <Input
-                        type="number"
+                        inputMode="decimal"
                         value={pricingRates.tax_percent}
                         aria-invalid={taxInvalid || undefined}
                         onChange={(event) => updatePricingDraft("tax_percent", event.target.value)}
-                        min={0}
-                        max={100}
-                        step="any"
                         required
                       />
                     </FormField>
@@ -5561,6 +5582,7 @@ export function SettingsPanel() {
             {activeSection === "maintenance" && user?.is_superuser && (
               <div className="settings-grouped">
                 <MaintenancePanel />
+                <TelemetrySamplingSettingsCard />
                 <TelemetryRetentionSettingsCard />
               </div>
             )}
@@ -5581,8 +5603,11 @@ export function SettingsPanel() {
 
             {activeSection === "sso" && user?.is_superuser && <OidcSettingsCard />}
 
+            {activeSection === "energy" && user?.is_superuser && <EnergyConnectionsPanel />}
+
             {activeSection === "spoolman" && (
               <div className="space-y-6">
+                <SpoolmanConsumptionReview />
                 <SpoolmanConnectCard
                   canEdit={!!user?.is_superuser}
                   actionHost={spoolmanActionHost}
@@ -5614,19 +5639,12 @@ export function SettingsPanel() {
                     </div>
                     <div className="settings-preference-row border-t border-border">
                       <span>{t("locale.label")}</span>
-                      <SettingsSegmented
-                        label={t("locale.label")}
-                        value={locale}
-                        options={SUPPORTED_LOCALES.map((option) => ({
-                          value: option,
-                          label: localeDefinitions[option].name,
-                        }))}
-                        onChange={setLocale}
-                      />
+                      <LocaleToggle variant="field" />
                     </div>
                   </div>
                 </SettingsCard>
 
+                <StartupSetting />
                 <SettingsCard
                   title={uiText("Printers and prints")}
                   description={uiText(
@@ -5778,7 +5796,7 @@ export function SettingsPanel() {
                         value2: String(METADATA_FIELDS.length),
                       })}
                     </p>
-                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="grid gap-2 @min-[32rem]:grid-cols-2 @min-[48rem]:grid-cols-3">
                       {METADATA_FIELDS.map((field) => (
                         <label
                           key={field.id}
@@ -6119,7 +6137,9 @@ export function SettingsPanel() {
               <div className="settings-grouped">
                 <SettingsCard
                   title={uiText("Version")}
-                  description={uiText("Self-hosted asset management for 3D printing workflows.")}
+                  description={uiText(
+                    "A self-hosted 3D printing workspace, from model library to printer.",
+                  )}
                   action={
                     <div className="flex flex-wrap gap-2">
                       <a

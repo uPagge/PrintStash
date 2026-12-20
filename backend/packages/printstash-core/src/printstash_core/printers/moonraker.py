@@ -7,6 +7,7 @@ import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, AsyncContextManager, Protocol, cast
 from urllib.parse import quote
@@ -17,6 +18,7 @@ import websockets
 from websockets.exceptions import WebSocketException
 
 from .contracts import PrinterClient, SnapshotCallback
+from .history import HistoryPage, ProviderRun
 from .models import (
     Capability,
     MachineControlConflict,
@@ -31,10 +33,41 @@ from .models import (
     ProviderId,
     TuningControl,
 )
+from .moonraker_runs import HistoryEntryError, RunTracker, run_from_history_job
+from .moonraker_spoolman import (
+    InvalidSpoolmanResponse,
+    SpoolmanComponentAbsent,
+    SpoolmanComponentState,
+    SpoolmanObservation,
+    SpoolmanUnavailable,
+    SpoolmanUnavailableReason,
+    moonraker_instance_id,
+    native_spoolman_status,
+    spoolman_component,
+)
+from .qidi_box import QIDI_BOX_OBJECTS
 
 
 class MoonrakerError(RuntimeError):
     """Raised when a Moonraker request fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        invalid_response: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.invalid_response = invalid_response
+
+
+class _StartOutcomeUnknown(MoonrakerError):
+    code = "dispatch_outcome_unknown"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
 
 
 SUBSCRIPTIONS: dict[str, list[str] | None] = {
@@ -60,6 +93,8 @@ SUBSCRIPTIONS: dict[str, list[str] | None] = {
     "fan": ["speed"],  # Optional Klipper object; absent hardware returns no speed.
     "idle_timeout": ["state"],
     "webhooks": ["state", "state_message"],
+    # Optional QIDI Box objects; Klipper omits objects a printer lacks.
+    **QIDI_BOX_OBJECTS,
 }
 
 _BED_MEASUREMENT_OBJECTS = {
@@ -72,6 +107,7 @@ _BED_MEASUREMENT_OBJECTS = {
 _MEASURE_BED_COMMAND = "BED_MESH_CALIBRATE"
 _BED_MEASUREMENT_TIMEOUT = 105.0  # Probe grids commonly outlast an ordinary request.
 _BED_MEASUREMENT_READ_TIMEOUT = 5.0
+_SPOOLMAN_READ_TIMEOUT = 5.0
 _IDLE_PRINT_STATES = frozenset({"standby", "complete", "cancelled"})
 _LIVE_PRINT_STATES = _IDLE_PRINT_STATES | {"printing", "paused"}
 
@@ -171,7 +207,8 @@ class MoonrakerClient:
             raise MoonrakerError(f"transport error: {exc}") from exc
         if not 200 <= response.status_code < 300:
             raise MoonrakerError(
-                f"moonraker {response.status_code}: {response.text[:200]}"
+                f"moonraker {response.status_code}: {response.text[:200]}",
+                status_code=response.status_code,
             )
         try:
             payload: object = response.json()
@@ -180,7 +217,10 @@ class MoonrakerClient:
                 raise MoonrakerError("no G-code receipt") from None
             return {"raw": response.text}
         if not isinstance(payload, dict):
-            raise MoonrakerError("invalid Moonraker response: expected a JSON object")
+            raise MoonrakerError(
+                "invalid Moonraker response: expected a JSON object",
+                invalid_response=True,
+            )
         if require_gcode_receipt and (
             payload.get("result") != "ok" or "error" in payload
         ):
@@ -195,6 +235,78 @@ class MoonrakerClient:
 
     async def server_config(self) -> dict[str, Any]:
         return await self._request("GET", "/server/config")
+
+    async def inspect_spoolman(self) -> SpoolmanObservation:
+        """Read current tracking evidence for this controller within one deadline."""
+        try:
+            async with asyncio.timeout(min(self.timeout, _SPOOLMAN_READ_TIMEOUT)):
+                return await self._inspect_spoolman()
+        except TimeoutError:
+            reason = SpoolmanUnavailableReason.TIMEOUT
+        except httpx.InvalidURL:
+            reason = SpoolmanUnavailableReason.TRANSPORT_ERROR
+        except (InvalidSpoolmanResponse, MoonrakerError) as error:
+            if isinstance(error, InvalidSpoolmanResponse) or error.invalid_response:
+                reason = SpoolmanUnavailableReason.INVALID_RESPONSE
+            elif error.status_code in (401, 403):
+                reason = SpoolmanUnavailableReason.ACCESS_DENIED
+            elif error.status_code is not None:
+                reason = SpoolmanUnavailableReason.HTTP_ERROR
+            elif isinstance(error.__cause__, httpx.TimeoutException):
+                reason = SpoolmanUnavailableReason.TIMEOUT
+            else:
+                reason = SpoolmanUnavailableReason.TRANSPORT_ERROR
+        return SpoolmanUnavailable(datetime.now(UTC), reason)
+
+    async def _inspect_spoolman(self) -> SpoolmanObservation:
+        inventory = await self._request("GET", "/server/info", follow_redirects=False)
+        component = spoolman_component(inventory)
+        if component is SpoolmanComponentState.FAILED:
+            return SpoolmanUnavailable(
+                datetime.now(UTC), SpoolmanUnavailableReason.COMPONENT_FAILED
+            )
+        if component is SpoolmanComponentState.INCONSISTENT:
+            return SpoolmanUnavailable(
+                datetime.now(UTC), SpoolmanUnavailableReason.INCONSISTENT_COMPONENT
+            )
+        listed = component is SpoolmanComponentState.LOADED
+        try:
+            status = await self._request(
+                "GET", "/server/spoolman/status", follow_redirects=False
+            )
+        except MoonrakerError as error:
+            if error.status_code != 404:
+                raise
+            if listed:
+                return SpoolmanUnavailable(
+                    datetime.now(UTC), SpoolmanUnavailableReason.INCONSISTENT_COMPONENT
+                )
+        else:
+            if not listed:
+                return SpoolmanUnavailable(
+                    datetime.now(UTC), SpoolmanUnavailableReason.INCONSISTENT_COMPONENT
+                )
+            # An empty queue can also mean Moonraker has started a delivery.
+            return native_spoolman_status(status, datetime.now(UTC))
+
+        # A missing status route only corroborates a validated component inventory.
+        try:
+            identity = await self._request(
+                "GET",
+                "/server/database/item",
+                params={"namespace": "moonraker", "key": "instance_id"},
+                follow_redirects=False,
+            )
+        except MoonrakerError as error:
+            if error.status_code != 404:
+                raise
+            return SpoolmanUnavailable(
+                datetime.now(UTC),
+                SpoolmanUnavailableReason.INSTANCE_IDENTITY_UNAVAILABLE,
+            )
+        return SpoolmanComponentAbsent(
+            datetime.now(UTC), moonraker_instance_id(identity)
+        )
 
     async def _query_objects(
         self, objects: dict[str, list[str] | None]
@@ -219,18 +331,51 @@ class MoonrakerClient:
         if isinstance(status_result, dict) and isinstance(
             status_result.get("status"), dict
         ):
-            status_result["status"]["material_slots"] = material_slots
+            live_status = status_result["status"]
+            live_status["material_slots"] = material_slots
+            tracker = RunTracker()
+            tracker.observe_status(live_status)
+            if tracker.has_file:
+                tracker.observe_history_job(await self._latest_history_job())
+            run = tracker.changed()
+            print_stats = live_status.get("print_stats")
+            if run is not None and isinstance(print_stats, dict):
+                print_stats.update(run)
         return status
+
+    async def _latest_history_job(self) -> Mapping[str, Any] | None:
+        """The newest history job, or None when history is unavailable.
+
+        Moonraker's history component is optional; live status must not
+        depend on it.
+        """
+        try:
+            data = await self._request(
+                "GET",
+                "/server/history/list",
+                params={"limit": 1, "order": "desc"},
+            )
+        except MoonrakerError:
+            return None
+        result = data.get("result")
+        jobs = result.get("jobs") if isinstance(result, Mapping) else None
+        if isinstance(jobs, list) and jobs and isinstance(jobs[0], Mapping):
+            return jobs[0]
+        return None
 
     @staticmethod
     def _spoolman_material_slots(spool_id: object) -> list[dict[str, Any]]:
-        if isinstance(spool_id, bool):
+        if isinstance(spool_id, bool) or (
+            isinstance(spool_id, float) and not spool_id.is_integer()
+        ):
             spool_id = None
         try:
             normalized = (
                 int(spool_id) if isinstance(spool_id, (str, int, float)) else None
             )
         except TypeError, ValueError:
+            normalized = None
+        if normalized is not None and normalized <= 0:
             normalized = None
         return [
             {
@@ -301,9 +446,18 @@ class MoonrakerClient:
 
     async def start_print(self, remote_filename: str) -> dict[str, Any]:
         async with self._command_lock():
-            return await self._request(
-                "POST", "/printer/print/start", params={"filename": remote_filename}
-            )
+            try:
+                receipt = await self._request(
+                    "POST", "/printer/print/start", params={"filename": remote_filename}
+                )
+            except MoonrakerError as error:
+                if not error.invalid_response:
+                    raise
+                raise _StartOutcomeUnknown() from error
+            # An ambiguous reply can arrive after Klipper accepted the start.
+            if receipt.get("result") != "ok" or "error" in receipt:
+                raise _StartOutcomeUnknown()
+            return receipt
 
     async def start(self, remote_filename: str) -> dict[str, Any]:
         return await self.start_print(remote_filename)
@@ -498,12 +652,44 @@ class MoonrakerClient:
     async def emergency_stop(self) -> dict[str, Any]:
         return await self._request("POST", "/printer/emergency_stop")
 
-    async def get_print_history(self, limit: int = 50) -> list[dict[str, Any]]:
-        data = await self._request(
-            "GET", "/server/history/list", params={"limit": limit}
+    async def print_history(self, *, since: datetime | None, limit: int) -> HistoryPage:
+        """Finished runs that started after ``since``, oldest first."""
+        if limit <= 0:
+            raise ValueError("history limit must be positive")
+        params: dict[str, Any] = {"limit": limit, "order": "asc"}
+        if since is not None:
+            params["since"] = since.timestamp()
+        data = await self._request("GET", "/server/history/list", params=params)
+        result = data.get("result")
+        jobs = result.get("jobs") if isinstance(result, Mapping) else None
+        if not isinstance(jobs, list):
+            raise MoonrakerError("invalid Moonraker history: expected a job list")
+        runs: list[ProviderRun] = []
+        for job in jobs:
+            if not isinstance(job, Mapping):
+                raise MoonrakerError("invalid Moonraker history: expected job objects")
+            try:
+                run = run_from_history_job(job)
+            except HistoryEntryError as exc:
+                raise MoonrakerError(str(exc)) from exc
+            if run is not None:
+                runs.append(run)
+        runs.sort(key=lambda run: run.started_at)
+        return HistoryPage(
+            runs=tuple(runs),
+            complete=len(jobs) < limit,
+            total_runs=await self._total_jobs(),
         )
-        jobs = data.get("result", {}).get("jobs", [])
-        return cast(list[dict[str, Any]], jobs)
+
+    async def _total_jobs(self) -> int | None:
+        try:
+            data = await self._request("GET", "/server/history/totals")
+        except MoonrakerError:
+            return None
+        result = data.get("result")
+        totals = result.get("job_totals") if isinstance(result, Mapping) else None
+        total = totals.get("total_jobs") if isinstance(totals, Mapping) else None
+        return total if isinstance(total, int) and not isinstance(total, bool) else None
 
     def _ws_url(self) -> str:
         if self.base_url.startswith("https://"):
@@ -577,6 +763,7 @@ class MoonrakerClient:
                     }
                     await websocket.send(json.dumps(subscribe_payload))
                     backoff = 1.0
+                    runs = RunTracker()
 
                     while True:
                         if stop_event is not None and stop_event.is_set():
@@ -607,7 +794,12 @@ class MoonrakerClient:
                                 else {}
                             )
                             if status:
-                                await on_status(dict(status))
+                                runs.observe_status(status)
+                                if runs.has_file:
+                                    runs.observe_history_job(
+                                        await self._latest_history_job()
+                                    )
+                                await on_status(_with_run(dict(status), runs))
                             continue
 
                         if message.get("method") == "notify_status_update":
@@ -615,7 +807,21 @@ class MoonrakerClient:
                             if isinstance(params, list) and params:
                                 status = params[0]
                                 if isinstance(status, Mapping):
-                                    await on_status(dict(status))
+                                    runs.observe_status(status)
+                                    await on_status(_with_run(dict(status), runs))
+                            continue
+                        if message.get("method") == "notify_history_changed":
+                            params = message.get("params") or []
+                            change = (
+                                params[0]
+                                if isinstance(params, list) and params
+                                else None
+                            )
+                            if isinstance(change, Mapping):
+                                runs.observe_history_job(change.get("job"))
+                                run = runs.changed()
+                                if run is not None:
+                                    await on_status({"print_stats": run})
                             continue
                         if message.get("method") == "notify_active_spool_set":
                             params = message.get("params") or []
@@ -758,6 +964,19 @@ class MoonrakerClient:
             await on_snapshot(PrinterSnapshot.from_legacy_payload(status))
 
         await self.subscribe(convert, stop_event=stop_event)
+
+
+def _with_run(status: dict[str, Any], runs: RunTracker) -> dict[str, Any]:
+    """Attach a changed run identity to the status delta it belongs to."""
+    run = runs.changed()
+    if run is None:
+        return status
+    print_stats = status.get("print_stats")
+    status["print_stats"] = {
+        **(dict(print_stats) if isinstance(print_stats, Mapping) else {}),
+        **run,
+    }
+    return status
 
 
 class MoonrakerFactory:

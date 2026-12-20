@@ -39,6 +39,7 @@ import {
 import { useI18n } from "@/lib/i18n";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { bytesByWhere, placeKind } from "@/lib/storage-locations";
+import { capacityState, freeBytes, storageUses } from "@/lib/storage-usage";
 import { formatBytes } from "@printstash/domain/format";
 import { knownUiText } from "@/lib/locale";
 
@@ -229,41 +230,17 @@ export function StorageInventoryPanel() {
   }
 
   const current = report?.inventory;
-  const liveBytes =
-    current?.buckets.reduce(
-      (total, bucket) =>
-        total +
-        (bucket.lifecycle === "live"
-          ? Math.max(0, bucket.logical_bytes - bucket.external_bytes)
-          : 0),
-      0,
-    ) ?? 0;
-  const generatedBytes =
-    current?.buckets.reduce(
-      (total, bucket) => total + (bucket.lifecycle === "owned" ? bucket.logical_bytes : 0),
-      0,
-    ) ?? 0;
-  const trashBytes =
-    current?.buckets.reduce(
-      (total, bucket) =>
-        total +
-        (bucket.lifecycle === "trash"
-          ? Math.max(0, bucket.logical_bytes - bucket.external_bytes)
-          : 0),
-      0,
-    ) ?? 0;
-  const groups = [
-    { label: t("Model and print files"), value: liveBytes, Icon: Box },
-    { label: t("Previews and generated files"), value: generatedBytes, Icon: Images },
-    { label: t("Files in trash"), value: trashBytes, Icon: Trash2 },
-    { label: t("Backup copies"), value: current?.backup_bytes ?? 0, Icon: Archive },
-  ];
-  const otherBytes = Math.max(
-    0,
-    (current?.unique_owned_bytes ?? 0) - groups.reduce((total, group) => total + group.value, 0),
-  );
-  if (otherBytes > 0)
-    groups.push({ label: t("Other stored files"), value: otherBytes, Icon: Database });
+  const useLabels = {
+    library: { label: t("Model and print files"), Icon: Box },
+    generated: { label: t("Previews and generated files"), Icon: Images },
+    trash: { label: t("Files in trash"), Icon: Trash2 },
+    backups: { label: t("Backup copies"), Icon: Archive },
+    other: { label: t("Other stored files"), Icon: Database },
+  };
+  const groups = (current ? storageUses(current) : []).map((entry) => ({
+    ...useLabels[entry.use],
+    value: entry.bytes,
+  }));
   const visibleGroups = groups.filter((group) => group.value > 0);
   const largestGroup = Math.max(1, ...visibleGroups.map((group) => group.value));
   const actionableCleanup = cleanupPreviews
@@ -276,14 +253,8 @@ export function StorageInventoryPanel() {
     backups: t("Backups ready for review"),
   };
   const cleanupIcons = { staging: Clock3, cache: Images, trash: Trash2, backups: Archive };
-  const capacityStatus = current?.volumes.some((volume) => volume.status === "blocked")
-    ? "blocked"
-    : current?.volumes.length && current.volumes.every((volume) => volume.status === "available")
-      ? "available"
-      : "unknown";
-  const availableBytes =
-    current?.provider_capacity.available_bytes ??
-    (current?.volumes.length === 1 ? current.volumes[0].free_bytes : null);
+  const capacityStatus = current ? capacityState(current) : "unknown";
+  const availableBytes = current ? freeBytes(current) : null;
   const samples = [...(report?.history ?? [])].sort((a, b) =>
     a.sampled_at.localeCompare(b.sampled_at),
   );
@@ -335,7 +306,7 @@ export function StorageInventoryPanel() {
       )}
       {!current && !error && (
         <div role="status" aria-label={t("Loading storage insights…")} className="space-y-5 py-4">
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
+          <div className="grid grid-cols-2 gap-4 @min-[38rem]:grid-cols-3">
             {[0, 1, 2].map((item) => (
               <div key={item} className="space-y-3">
                 <Skeleton className="h-4 w-24" />
@@ -488,10 +459,10 @@ export function StorageInventoryPanel() {
               </p>
             </section>
           )}
-          <div className="grid border-b lg:grid-cols-2">
+          <div className="grid border-b @min-[42rem]:grid-cols-2">
             <section
               aria-labelledby="storage-by-purpose-title"
-              className="min-w-0 border-b py-4 lg:border-b-0 lg:border-r lg:pe-6"
+              className="min-w-0 border-b py-4 @min-[42rem]:border-b-0 @min-[42rem]:border-r @min-[42rem]:pe-6"
             >
               <div className="flex items-center gap-2">
                 <Box className="h-4 w-4 text-muted-foreground" aria-hidden />
@@ -539,7 +510,10 @@ export function StorageInventoryPanel() {
                 {t("Based on recorded file sizes. Shared files may appear in more than one total.")}
               </p>
             </section>
-            <section aria-labelledby="storage-history-title" className="min-w-0 py-4 lg:ps-6">
+            <section
+              aria-labelledby="storage-history-title"
+              className="min-w-0 py-4 @min-[42rem]:ps-6"
+            >
               <div className="flex items-center gap-2">
                 <TrendingUp className="h-4 w-4 text-muted-foreground" aria-hidden />
                 <h3 id="storage-history-title" className="text-sm font-semibold">
@@ -619,8 +593,8 @@ export function StorageInventoryPanel() {
             <h3 id="measurement-details-title" className="pb-1 text-sm font-semibold">
               {t("Measurement details")}
             </h3>
-            <div className="grid lg:grid-cols-2">
-              <section className="min-w-0 py-4 lg:border-r lg:pe-6">
+            <div className="grid @min-[42rem]:grid-cols-2">
+              <section className="min-w-0 py-4 @min-[42rem]:border-r @min-[42rem]:pe-6">
                 <h4 className="text-xs font-medium text-muted-foreground">{t("Files by type")}</h4>
                 <div className="mt-2 divide-y divide-border">
                   {current.buckets
@@ -652,8 +626,8 @@ export function StorageInventoryPanel() {
                   )}
                 </div>
               </section>
-              <section className="min-w-0 py-4 text-xs lg:ps-6">
-                <dl className="grid gap-3 sm:grid-cols-2">
+              <section className="min-w-0 py-4 text-xs @min-[42rem]:ps-6">
+                <dl className="grid gap-3 @min-[36rem]:grid-cols-2">
                   <div>
                     <dt className="text-muted-foreground">{t("Logical references")}</dt>
                     <dd className="mt-1 font-medium tabular-nums">
@@ -715,7 +689,7 @@ export function StorageInventoryPanel() {
             </div>
           </section>
           <section
-            className="flex h-[36rem] flex-col border-t px-4 py-4 sm:h-[28rem] sm:px-5"
+            className="flex h-[36rem] flex-col border-t px-4 py-4 @min-[36rem]:h-[28rem] sm:px-5"
             aria-labelledby="collection-storage-title"
           >
             <h3 id="collection-storage-title" className="text-sm font-semibold">
@@ -730,7 +704,7 @@ export function StorageInventoryPanel() {
                   ? `models-${selectedCollection.collection_id ?? 0}`
                   : "collections"
               }
-              className="mt-3 min-h-0 flex-1 overflow-y-auto"
+              className="@container/storage-list relative mt-3 min-h-0 flex-1 overflow-y-auto"
             >
               {selectedCollection ? (
                 <div
@@ -744,7 +718,7 @@ export function StorageInventoryPanel() {
                   </Button>
                   <div className="flex flex-wrap items-end justify-between gap-2">
                     <div>
-                      <h4 className="text-sm font-semibold">
+                      <h4 className="text-sm font-semibold wrap-anywhere">
                         {t("Models in {collection}", { collection: selectedCollection.name })}
                       </h4>
                       <p className="mt-1 text-xs text-muted-foreground">
@@ -773,19 +747,19 @@ export function StorageInventoryPanel() {
                       </Button>
                     </div>
                   ) : models.length ? (
-                    <ul className="mt-4 grid gap-x-8 sm:grid-cols-2">
+                    <ul className="mt-4 grid gap-x-8 @min-[32rem]/storage-list:grid-cols-2">
                       {models.map((model) => (
                         <li key={model.model_id} className="min-w-0 border-b border-border">
                           <Button
                             asChild
                             variant="ghost"
                             size="sm"
-                            className="h-auto w-full justify-start gap-3 px-1 py-3 text-left"
+                            className="h-auto w-full justify-start gap-2 px-1 py-3 text-left @min-[20rem]/storage-list:gap-3"
                           >
                             <Link href={`/models/${model.model_id}`}>
                               <Box className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                               <span
-                                className="min-w-0 flex-1 truncate text-sm font-medium"
+                                className="min-w-0 flex-1 text-sm font-medium whitespace-normal wrap-anywhere"
                                 title={model.name}
                               >
                                 {model.name}
@@ -809,8 +783,24 @@ export function StorageInventoryPanel() {
                     </p>
                   )}
                 </div>
+              ) : collectionsRead.isError && !collectionsRead.data ? (
+                <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
+                  <span>{t("Could not load collection storage.")}</span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={collectionsRead.isFetching}
+                    onClick={() => void collectionsRead.refetch()}
+                  >
+                    {t("Retry")}
+                  </Button>
+                </div>
+              ) : collectionsRead.isPending ? (
+                <p role="status" className="text-xs text-muted-foreground">
+                  {t("Loading…")}
+                </p>
               ) : collections.length ? (
-                <ul className="grid gap-x-8 sm:grid-cols-2">
+                <ul className="grid gap-x-8 @min-[32rem]/storage-list:grid-cols-2">
                   {collections.map((collection) => {
                     const collectionId = collection.collection_id ?? 0;
                     const isLoading = loadingCollectionId === collectionId;
@@ -822,7 +812,7 @@ export function StorageInventoryPanel() {
                         <Button
                           variant="ghost"
                           size="sm"
-                          className="h-auto min-w-0 w-full justify-start gap-3 px-1 py-3 text-left"
+                          className="h-auto min-w-0 w-full justify-start gap-2 px-1 py-3 text-left @min-[20rem]/storage-list:gap-3"
                           onClick={() => {
                             if (isLoading) closeModels();
                             else void showModels(collection);
@@ -831,7 +821,7 @@ export function StorageInventoryPanel() {
                           <Folder className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                           <span className="min-w-0 flex-1">
                             <span
-                              className="block truncate text-sm font-medium"
+                              className="block text-sm font-medium whitespace-normal wrap-anywhere"
                               title={collection.name}
                             >
                               {collection.name}
@@ -936,7 +926,7 @@ export function StorageInventoryPanel() {
                 <h3 id="storage-activity-title" className="text-sm font-semibold">
                   {t("Recent storage activity")}
                 </h3>
-                <div className="mt-3 grid gap-5 sm:grid-cols-2">
+                <div className="mt-3 grid gap-5 @min-[36rem]:grid-cols-2">
                   {activity.active_reservations.length > 0 && (
                     <div>
                       <h4 className="text-xs font-medium">{t("Active reservations")}</h4>
@@ -947,7 +937,9 @@ export function StorageInventoryPanel() {
                           >
                             {t("{operation} · {size}", {
                               operation: reservation.operation_kind,
-                              size: bytes(reservation.required_bytes, locale),
+                              size: reservation.unreadable
+                                ? t("settings.storageReservationUnreadable")
+                                : bytes(reservation.required_bytes, locale),
                             })}
                           </li>
                         ))}

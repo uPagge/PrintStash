@@ -8,15 +8,15 @@ Roadmap feedback belongs in
 [the public roadmap discussion](https://github.com/xiao-villamor/PrintStash/discussions/1).
 Issues are better for confirmed bugs or scoped implementation work.
 
-## 0.16.0 on main
+## 0.17.1 on main
 
-The [0.16.0 preview notes](0.16.0-release-preview.md) cover the work on
-`main`, including Model attachments, the printer workspace, production
-costing, and sliced multi-plate revisions. The [0.16.0 changelog](../CHANGELOG.md#0160)
-tracks the detailed scope.
+0.17.1 adds German and Simplified Chinese, and makes browser capture and
+analytics on older CPUs more reliable. The [0.17.1 changelog](../CHANGELOG.md#0171)
+tracks the detailed scope, and the [0.17.0 changelog](../CHANGELOG.md#0170) the
+Statistics and Library source work it builds on.
 
 Check [GitHub Releases](https://github.com/xiao-villamor/PrintStash/releases) for published images.
-Read the [0.16.0 upgrade notes](../UPGRADE.md#0160-notes) before updating.
+Read the [0.17.1 upgrade notes](../UPGRADE.md#0171-notes) before updating.
 
 SQLite plus local filesystem storage remain the default path; PostgreSQL,
 remote storage, cloud backups, and provider adapters are optional.
@@ -143,10 +143,38 @@ Shipped in 0.8.0:
   `filament_used_g` (reuses the existing `print_results` + `mm_to_grams`
   pipeline). Moonraker-measured prints only — Bambu does not report live
   consumption
-- Double-count safety: at write time, skip our own decrement when Spoolman
-  reports an active spool that Moonraker's native hook is already counting (with
-  a manual "write back anyway" override), plus a UI warning — so a print is
-  never counted twice
+- The original integration checked a global active-spool setting. Current
+  builds use [per-printer tracking and consumption review](provider-support.md#spoolman-consumption).
+
+### Inventory ownership
+
+[Materials](provider-support.md#find-a-spool) reads physical spools from
+Spoolman. Registration, labels, shelf moves, weighing and retirement stay
+there. The saved printer feed describes where an operator loaded material.
+A filament profile describes a reusable preset. Neither owns a balance.
+Installations without Spoolman can keep using manual feeds and local profiles.
+
+[Queue reservations](provider-support.md#reserve-filament-for-the-queue)
+use the selected plate's estimated demand and a fresh inventory reading.
+PrintStash keeps the queue order, stock holds and accounting decisions.
+Only a separate, verified consumption action can change the balance in
+Spoolman.
+
+We are keeping one editable inventory. Before adding a standalone local
+inventory, we need evidence from operators who work without Spoolman that
+the shorter setup justifies maintaining a second implementation. A label
+can identify a spool without conveying what it weighs or which installation
+issued its number.
+
+Any future transfer would need an export with the source identity, stable
+spool references, net weight, tare, units, observation time and retirement
+state. An import preview should match previously transferred references,
+flag conflicts and missing measurements, and require review for ambiguous
+matches. Name, color or a reused number alone cannot establish identity.
+Switching sources would require pausing writes, reconciling pending
+consumption, comparing balances and retaining a recovery export before
+enabling the new writer. These transfer and switching controls are not
+available today.
 
 ## 0.9 — Provider Maturity (delivered in 0.9.0)
 

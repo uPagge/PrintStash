@@ -1,11 +1,11 @@
 # Known Limitations
 
-PrintStash is an early self-hosted release for local 3D printing asset
-management. It is useful today, but it is deliberately not trying to be a full
+PrintStash is an early self-hosted release of a 3D printing workspace, from
+model library to printer. It is useful today, but it is deliberately not trying to be a full
 manufacturing platform.
 
-This page follows development on `main`. See the [0.16.0 preview notes](0.16.0-release-preview.md)
-for changes in preparation and [GitHub Releases](https://github.com/xiao-villamor/PrintStash/releases)
+This page follows development on `main`. See the [0.17.1 changelog](../CHANGELOG.md#0171)
+for the current release and [GitHub Releases](https://github.com/xiao-villamor/PrintStash/releases)
 for published builds. Anything marked beta here remains beta.
 
 ## Printer Providers
@@ -47,9 +47,18 @@ for published builds. Anything marked beta here remains beta.
   [conversion limits](bgcode-preview.md). Prusa Connect cloud, SLA printers, raw G-code controls, and measured filament
   consumption are not.
 - Elegoo Neptune 4, 4 Pro, 4 Plus, and 4 Max use Moonraker. Centauri Carbon and
-  Carbon 2 have beta local status/control support and beta chunked HTTP
-  upload, but no file inventory, deletion, or print-history import. Neptune
-  2/3, OrangeStorm, and SLA models are not covered.
+  Carbon 2 have beta local status/control support, beta chunked HTTP
+  upload, and print history read while the printer is not printing, but no
+  file inventory or deletion. Neptune 2/3, OrangeStorm, and SLA models are not
+  covered.
+- Printer history sync records runs a printer finished while PrintStash was
+  not watching only for providers that keep a history: Moonraker, OctoPrint
+  and Elegoo Centauri. PrusaLink and Bambu LAN keep none, so a run that starts
+  and ends while PrintStash is away is not recorded. OctoPrint keeps only the
+  latest run of each file and reports a cancel as a failure. Runs a printer
+  only counts carry no file, time or outcome; the difference is logged, not
+  recorded. Statistics has no separate energy chart yet; measured energy
+  appears in a run's production cost.
 - Provider behavior still needs more real-world hardware validation across
   printers, firmware versions, networks, and auth setups. In particular, the
   0.11.0 protocol corrections — the Moonraker `server.connection.identify`
@@ -67,8 +76,9 @@ for published builds. Anything marked beta here remains beta.
 
 ## Deployment
 
-- A SQLite installation may log an intermittent DBOS error on restart after an
-  upgrade from 0.14.0 to 0.16.0. See the [startup log and health checks](../UPGRADE.md#intermittent-dbos-error-on-restart).
+- Up to 0.16.0, a restart with background work pending may log an intermittent
+  DBOS error. From 0.17.0, startup waits for its lanes instead. See the
+  [startup log and health checks](../UPGRADE.md#intermittent-dbos-error-on-restart).
 - Connection-pool exhaustion reported in [#495](https://github.com/xiao-villamor/PrintStash/issues/495)
   has not been reproduced. The import scheduling and SQLite pool changes included
   in 0.15.1 mitigate likely contention, but do not establish a confirmed fix. Confirmation
@@ -76,6 +86,9 @@ for published builds. Anything marked beta here remains beta.
   separate pool defaults.
 
 - Docker Compose is the recommended install path.
+- The container image bundles SQLite 3.54.1. A source install uses its Python's
+  SQLite; versions before 3.51.3 carry the upstream
+  [WAL-reset corruption race](https://sqlite.org/wal.html#walresetbug).
 - SQLite and local disk are the default path and the best-tested path for home
   installs.
 - Local data and thumbnail roots are bound to the installation with a role-specific
@@ -124,13 +137,11 @@ for published builds. Anything marked beta here remains beta.
   snapshots, not a requirement for the built-in flow. The capability API reports
   support for both database backends. Files indexed in place from external
   Library sources remain outside PrintStash backups and need separate protection.
-- One API process per vault. Do not pass `--workers` greater than one or run
-  multiple API replicas against the same vault: rate limits, session
-  coordination and printer/folder supervisors are deliberately process-local.
-  Startup claims a vault lock and fails fast if another API process is already
-  active. Background work can be spread over `python -m app.worker` processes,
-  but only on PostgreSQL with one volume every process mounts (staged uploads
-  live on local disk); SQLite supports a single process.
+- SQLite and the default all-in-one deployment use one process per vault.
+  Shared deployments require PostgreSQL and a common filesystem with reliable
+  file locks, even with S3. See [Stateless backend](deployment.md#stateless-backend).
+  Vault accounts share a workspace. Independent customer isolation requires
+  separate vaults.
 - Realtime notices (a thumbnail landing, a Job finishing) are best effort. A
   dropped notice is recovered by the page's periodic refresh or on reconnect,
   not immediately.
@@ -192,14 +203,14 @@ for published builds. Anything marked beta here remains beta.
 
 ## Data And Metadata
 
-- In the 0.16.0 preview, sliced Bambu Studio and OrcaSlicer 3MF exports can be browsed one G-code plate
+- Since 0.16.0, sliced Bambu Studio and OrcaSlicer 3MF exports can be browsed one G-code plate
   at a time in Model detail. Discovery is limited to 64 canonical
   `Metadata/plate_<N>.gcode` members and the configured 3MF preview limits.
   It does not require source meshes or a saved plate layout. Unsliced projects
   have no toolpath to preview. Explicit `.gcode.3mf` files are Revisions, and
   the Send dialog separately selects the plate to send, queue or batch.
   A single sliced plate is selected automatically; multiple plates require a choice.
-  Bambu LAN sends the archive and selected plate. Other providers receive the extracted toolpath. PrintStash does not set per-print AMS mappings.
+  Bambu LAN sends the archive and selected plate. Other providers receive the extracted toolpath. Supported Bambu configurations offer [explicit AMS feed assignments](provider-support.md#assign-feeds-to-a-sliced-plate). Existing sliced Revisions show unknown per-plate filament requirements until metadata regeneration finishes.
   Multi-plate revision-wide estimates and material requirements are left unknown
   because the plates can use different settings; single-plate metadata is parsed.
 
@@ -261,6 +272,12 @@ for published builds. Anything marked beta here remains beta.
   devices, and names that are not UTF-8 are refused. Compressed RAR members need `bsdtar`, which the container image
   includes; uncompressed members are read without it. Browser captures and
   Pending Imports accept ZIP only.
+- A Library source that indexes the models inside its archives reads each
+  archive again whenever its size or modification time changes, and opening
+  one of its models extracts that model from the archive each time. On a remote
+  source both download the whole archive first, and an archive over 2 GiB is
+  skipped. Multi-volume archives and links inside archives are not read. A model
+  trashed from such an archive stays out until the archive itself changes.
 - The G-code toolpath viewer is a browser-side visualization aid. It is not a
   slicer-grade simulator and does not validate firmware-specific macros,
   acceleration, pressure advance, or printer safety. Previews retain all printable
@@ -279,8 +296,6 @@ for published builds. Anything marked beta here remains beta.
   them. Keep your install on a trusted network.
 - Delivery is at-least-once: a retried or recovered send can arrive more than
   once, so receivers should de-duplicate on the `Idempotency-Key` header.
-- The dispatcher is built for the supported single-process deployment. Its
-  database claim remains defensive, but horizontal API scaling is not supported.
 - Message formatting is fixed (no per-channel templates), the event set is the
   four above, and there is no separate "printer back online" event.
 - An auto-disabled channel is not re-enabled automatically and does not raise a
@@ -410,14 +425,17 @@ for published builds. Anything marked beta here remains beta.
 - Bambu AMS state depends on the fields exposed by the installed firmware.
   Moonraker's active Spoolman spool is tracked configuration, not physical
   detection. Other providers require manual feed state.
+- Automatic Spoolman write-back needs a live, identified Moonraker run.
+  Reconnects, incomplete controller information or a lost response may require
+  [manual reconciliation](provider-support.md#review-a-consumption-record).
 - Color differences are advisory. PrintStash does not slice files, purchase
   material, or account for consumption across multiple spools in one print.
 - A multi-material G-code needs a distinct loaded feed per material it uses.
   On a printer whose feeds share one tool (a Bambu AMS) any feed will do, so
-  two PLA requirements need two PLA feeds. PrintStash does not choose which
-  tray feeds which slicer filament; the printer applies its own mapping. On a
-  printer reporting several tools, a G-code naming a tool the printer does not
-  report remains `unknown` rather than being declared compatible or mismatched.
+  two PLA requirements need two PLA feeds in the compatibility preview.
+  PrintStash revalidates explicit Bambu assignments against the live tray
+  report before the start. On a printer reporting several tools, a G-code
+  naming a tool the printer does not report remains `unknown`.
 
 ## Storage preset evidence
 

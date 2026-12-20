@@ -1,4 +1,12 @@
-import { Fragment, useEffect, useRef, type MouseEvent, type ReactNode, type Ref } from "react";
+import {
+  Fragment,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+  type Ref,
+} from "react";
 import { Box, ChevronLeft, ChevronRight, FileText, Images, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/modal";
@@ -33,7 +41,9 @@ function previewLabel(state: PreviewCard, id: PreviewSelection) {
         state.views.find((image) => image.url === state.previews.large_cover_url))
       : state.views.find((image) => image.id === id);
   let label: string | undefined;
-  if (view?.role === "archive") {
+  if (view?.role === "source") {
+    label = uiText("modelPreview.photo");
+  } else if (view?.role === "archive") {
     label =
       view.plate !== null
         ? uiText("Plate {value1}", { value1: String(view.plate) })
@@ -149,6 +159,7 @@ export function ModelPreviewFrame({
       data-model-preview={name}
       data-image-kind={state.imageKind}
       onPointerEnter={state.enter}
+      onPointerMove={state.enter}
       onPointerLeave={state.leave}
     >
       <PreviewImage
@@ -205,8 +216,8 @@ function PreviewArrows({ state, size }: { state: PreviewCard; size: "card" | "ga
               )}
               aria-label={uiText(index === 0 ? "modelPreview.previous" : "modelPreview.next")}
               title={previewLabel(state, view.id)}
-              onPointerEnter={() => {
-                state.enter();
+              onPointerEnter={(event) => {
+                state.enter(event);
                 preview.prioritize(view);
               }}
               onPointerLeave={state.leave}
@@ -249,6 +260,10 @@ export function ModelPreviewControls({
   const viewLabel = previewLabel(state, shown);
   const viewIndex = navigationViews.findIndex((view) => view.id === shown);
   const showPosition = navigationViews.length >= 2 && viewIndex >= 0;
+  // A grid mounts a card per Model as it scrolls, and few galleries are ever
+  // opened: the dialog mounts on first open, then stays so it can close.
+  const [galleryUsed, setGalleryUsed] = useState(false);
+  if (state.open && !galleryUsed) setGalleryUsed(true);
   return (
     <>
       <div
@@ -264,7 +279,9 @@ export function ModelPreviewControls({
             <PreviewArrows state={state} size="card" />
           </div>
         )}
-        {(navigationViews.length >= 2 || state.previews.large_cover_url) && (
+        {(navigationViews.length >= 2 ||
+          state.previews.large_cover_url ||
+          state.previews.source_images?.length === 1) && (
           <div className="library-preview-reveal absolute bottom-1.5 left-1.5">
             <Button
               {...keepOffCard}
@@ -273,8 +290,8 @@ export function ModelPreviewControls({
               className="library-preview-views pointer-events-auto border-input bg-card px-1.5 py-0 text-2xs shadow-md hover:bg-card focus-visible:bg-card"
               aria-label={uiText("modelPreview.gallery")}
               title={
-                views.length >= 2
-                  ? uiText("modelPreview.views", { count: views.length })
+                navigationViews.length >= 2
+                  ? uiText("modelPreview.views", { count: navigationViews.length })
                   : uiText("modelPreview.gallery")
               }
               onPointerEnter={state.enter}
@@ -315,8 +332,9 @@ export function ModelPreviewControls({
             title={uiText("modelPreview.retry")}
             onClick={(event) => {
               stop(event);
-              // The bytes may be gone, not just late: ask for new views, then look again.
-              void onRecreate?.();
+              // Regenerating camera views cannot repair a captured photo.
+              if (!views.some((view) => view.id === preview.selected && view.role === "source"))
+                void onRecreate?.();
               preview.retry();
             }}
           >
@@ -324,19 +342,21 @@ export function ModelPreviewControls({
           </Button>
         )}
       </div>
-      <Modal
-        open={state.open}
-        title={uiText("modelPreview.gallery")}
-        description={
-          navigationViews.length >= 2
-            ? `${name} · ${uiText("modelPreview.views", { count: navigationViews.length })}`
-            : name
-        }
-        onClose={() => state.setOpen(false)}
-        className="max-w-6xl"
-      >
-        <ModelPreviewGallery name={name} cover={state.cover} previews={state.previews} />
-      </Modal>
+      {galleryUsed && (
+        <Modal
+          open={state.open}
+          title={uiText("modelPreview.gallery")}
+          description={
+            navigationViews.length >= 2
+              ? `${name} · ${uiText("modelPreview.views", { count: navigationViews.length })}`
+              : name
+          }
+          onClose={() => state.setOpen(false)}
+          className="max-w-6xl"
+        >
+          <ModelPreviewGallery name={name} cover={state.cover} previews={state.previews} />
+        </Modal>
+      )}
     </>
   );
 }
@@ -473,14 +493,16 @@ export function ModelPreviewGallery({
                 view.id === "cover"
                   ? (previews.large_cover_thumbnail_url ??
                     (previews.large_cover_view ? undefined : cover))
-                  : view.role === "archive"
-                    ? undefined
-                    : view.thumbnail_url;
+                  : "thumbnail_url" in view
+                    ? view.thumbnail_url
+                    : undefined;
               const path =
                 thumbnail ??
                 (previewTransferPolicy().neighbor || preview.selected === view.id
                   ? view.url
                   : null);
+              const savedImage =
+                view.id !== "cover" && (view.role === "archive" || view.role === "source");
               const selected = preview.selected === view.id;
               const label = previewLabel(state, view.id);
               return (
@@ -506,19 +528,15 @@ export function ModelPreviewGallery({
                     <ProtectedThumbnail
                       path={path}
                       alt=""
-                      eager
+                      eager={view.id === "cover" || view.role !== "source"}
                       fade
-                      priority={
-                        view.id !== "cover" && view.role === "archive" ? "background" : "intent"
-                      }
+                      priority={savedImage ? "background" : "intent"}
                       placeholder={<Images className="h-6 w-6 text-muted-foreground" />}
                       loadingPlaceholder={<LibraryPreviewPlaceholder />}
                       className="flex h-16 w-full items-center justify-center overflow-hidden bg-muted"
                       imageClassName={cn(
                         "h-full w-full",
-                        view.id !== "cover" && view.role === "archive"
-                          ? "object-cover"
-                          : "object-contain",
+                        savedImage ? "object-cover" : "object-contain",
                         imageKind === "slicer_render" && "dark:bg-preview-image-matte",
                       )}
                     />

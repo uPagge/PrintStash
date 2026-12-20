@@ -4,7 +4,15 @@ import { uiText } from "@/lib/locale";
 import { useUiLocale } from "@/lib/i18n";
 
 import { useState, type ReactNode } from "react";
-import { FileText, FolderSync, MoreHorizontal, Tags, Trash2 } from "lucide-react";
+import {
+  ArrowLeftRight,
+  FileArchive,
+  FileText,
+  FolderSync,
+  MoreHorizontal,
+  Tags,
+  Trash2,
+} from "lucide-react";
 
 import {
   downloadAuthenticatedFile,
@@ -13,6 +21,19 @@ import {
   trashSourceFile,
 } from "@/lib/api";
 import type { StlPreviewFailure } from "@/lib/use-stl-preview";
+import { CANONICAL_3MF_TYPES, downloadCanonical3mf } from "@/lib/canonical-3mf";
+import type { DownloadOutcome } from "@/lib/on-demand-download";
+import {
+  CONVERSION_TARGET,
+  downloadConvertedProject,
+  prepareConversionReview,
+  type ConversionReview,
+  SLICER_NAMES,
+  type ProjectSlicer,
+} from "@/lib/project-conversion";
+import { getSessionVersion } from "@/lib/session-transport";
+import { ConversionReviewDialog } from "@/components/conversion-review-dialog";
+import { useProjectProfile } from "@/lib/queries/project-profile";
 import { formatBytes } from "@/lib/format";
 import { useTags } from "@/lib/queries";
 import { copyText } from "@/lib/clipboard";
@@ -30,6 +51,12 @@ import { HashValue } from "./file-hashes";
 import { PropertyList, PropertyRow, SoftCard } from "./inspector-section";
 
 const SLICEABLE_TYPES = new Set(["stl", "3mf", "obj"]);
+
+/** The latest version of a source file leads its list (#756). Equal versions keep
+ * the Model's order. */
+function newestFirst(files: readonly FileRead[]): FileRead[] {
+  return files.toSorted((a, b) => b.version - a.version);
+}
 
 export function FilesTab({
   modelId,
@@ -53,9 +80,87 @@ export function FilesTab({
   fileFacts?: (file: FileRead) => ReactNode;
   sourcePlateCount?: { fileId: number; count: number } | null;
 }) {
-  useUiLocale();
+  const locale = useUiLocale();
   const { data: availableTags = [] } = useTags();
   const [menuFileId, setMenuFileId] = useState<number | null>(null);
+  // Downloads being prepared, by `<kind>:<file id>`.
+  const [preparing, setPreparing] = useState<ReadonlySet<string>>(new Set());
+
+  function prepareDownload(
+    key: string,
+    message: string,
+    run: () => Promise<DownloadOutcome | void>,
+  ) {
+    setMenuFileId(null);
+    setPreparing((current) => new Set(current).add(key));
+    toast.progress(message, key);
+    const settle = () => {
+      toast.dismiss(key);
+      setPreparing((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    };
+    void run().then(
+      (outcome) => {
+        settle();
+        if (outcome && !outcome.saved) toast.error(outcome.message);
+      },
+      (cause) => {
+        settle();
+        toast.error(cause);
+      },
+    );
+  }
+
+  function downloadCompact(file: FileRead) {
+    prepareDownload(
+      `canonical-3mf:${file.id}`,
+      uiText("Preparing a compact 3MF of {value1}…", { value1: file.original_filename }),
+      () => downloadCanonical3mf(file.id, file.original_filename),
+    );
+  }
+
+  const [review, setReview] = useState<{
+    file: FileRead;
+    conversion: ConversionReview;
+    session: ReturnType<typeof getSessionVersion>;
+  } | null>(null);
+
+  function downloadConverted(file: FileRead, target: ProjectSlicer) {
+    const session = getSessionVersion();
+    prepareDownload(
+      `project-conversion:${file.id}`,
+      uiText("Converting {value1} for {value2}…", {
+        value1: file.original_filename,
+        value2: SLICER_NAMES[target],
+      }),
+      async () => {
+        const outcome = await prepareConversionReview(file.id);
+        if (!outcome.ready) return { saved: false, message: outcome.message };
+        if (getSessionVersion() === session)
+          setReview((current) => current ?? { file, conversion: outcome.value, session });
+      },
+    );
+  }
+
+  async function confirmConversion() {
+    if (!review) return;
+    setReview(null);
+    if (getSessionVersion() !== review.session) return;
+    try {
+      const outcome = await downloadConvertedProject(
+        review.file.id,
+        review.file.original_filename,
+        review.conversion,
+      );
+      if (!outcome.saved) toast.error(outcome.message);
+    } catch (cause) {
+      toast.error(cause);
+    }
+  }
+
   const [tagsDialog, setTagsDialog] = useState<{ fileId: number | null; opened: number }>({
     fileId: null,
     opened: 0,
@@ -104,6 +209,15 @@ export function FilesTab({
   return (
     <Localized>
       <section>
+        {review && (
+          <ConversionReviewDialog
+            key={`${review.file.id}:${review.conversion.digest}`}
+            review={review.conversion}
+            actionLabel={uiText("Download converted project")}
+            onClose={() => setReview(null)}
+            onConfirm={() => void confirmConversion()}
+          />
+        )}
         <ConfirmModal
           open={deleteTarget !== null}
           onClose={() => setDeleteTarget(null)}
@@ -137,7 +251,7 @@ export function FilesTab({
           </p>
         )}
         <div className="space-y-3">
-          {sourceFiles.map((f) => {
+          {newestFirst(sourceFiles).map((f) => {
             const facts = fileFacts?.(f);
             return (
               <article
@@ -169,7 +283,7 @@ export function FilesTab({
                           {f.file_type.toUpperCase()} ·{" "}
                           {uiText("v{value1}", { value1: String(f.version) })} ·{" "}
                           {formatBytes(f.size_bytes)} ·{" "}
-                          {new Date(f.uploaded_at).toLocaleDateString()}
+                          {new Date(f.uploaded_at).toLocaleDateString(locale)}
                         </p>
                       </div>
                       <DropdownMenu
@@ -196,6 +310,29 @@ export function FilesTab({
                         }
                         contentClassName="w-56 border border-border bg-popover p-1 text-popover-foreground shadow-lg"
                       >
+                        {CANONICAL_3MF_TYPES.has(f.file_type) && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={preparing.has(`canonical-3mf:${f.id}`)}
+                            title={uiText(
+                              "Geometry only, in millimetres. Leaves out slicer settings and thumbnails.",
+                            )}
+                            className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-muted focus-visible:bg-muted focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
+                            onClick={() => downloadCompact(f)}
+                          >
+                            <FileArchive className="size-4" aria-hidden />
+                            {uiText("Download compact 3MF")}
+                          </button>
+                        )}
+                        {f.file_type === "3mf" && (
+                          <ConvertedProjectMenuItem
+                            modelId={modelId}
+                            fileId={f.id}
+                            disabled={preparing.has(`project-conversion:${f.id}`)}
+                            onSelect={(target) => downloadConverted(f, target)}
+                          />
+                        )}
                         {canEdit && (
                           <button
                             type="button"
@@ -352,5 +489,43 @@ export function FilesTab({
         )}
       </section>
     </Localized>
+  );
+}
+
+/**
+ * "Download for Bambu Studio" on an OrcaSlicer project, and the reverse. The
+ * project's settings evidence names the slicer that saved it; other files and
+ * projects whose slicer is not known show nothing.
+ */
+function ConvertedProjectMenuItem({
+  modelId,
+  fileId,
+  disabled,
+  onSelect,
+}: {
+  modelId: number;
+  fileId: number;
+  disabled: boolean;
+  onSelect: (target: ProjectSlicer) => void;
+}) {
+  const { data } = useProjectProfile(modelId, fileId);
+  const saved = data?.profile?.slicer ?? null;
+  if (saved === null) return null;
+  const target = CONVERSION_TARGET[saved];
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={disabled}
+      title={uiText(
+        "Keeps the plates, profiles and settings, translating those {value1} saves differently.",
+        { value1: SLICER_NAMES[saved] },
+      )}
+      className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-muted focus-visible:bg-muted focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
+      onClick={() => onSelect(target)}
+    >
+      <ArrowLeftRight className="size-4" aria-hidden />
+      {uiText("Download for {value1}", { value1: SLICER_NAMES[target] })}
+    </button>
   );
 }

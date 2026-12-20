@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote
 
 from fastapi import (
     APIRouter,
@@ -18,7 +17,7 @@ from fastapi.responses import (
     PlainTextResponse,
     Response,
 )
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.api.artifact_responses import delivery_request, render_delivery
 from app.api.edit_preconditions import edit_precondition
@@ -44,6 +43,7 @@ from app.db.models import (
 )
 from app.db.scopes import live
 from app.db.session import get_session
+from app.db.transactions import begin_write, read_snapshot, rollback_on_failure
 from app.modules.administration import runtime_config
 from app.modules.derivatives.sliced_reads import meshless_archives
 from app.modules.identity import auth, rbac
@@ -52,12 +52,18 @@ from app.modules.library.model_views.thumbnails import thumbnail_version
 from app.modules.media import thumbnail
 from app.modules.media.preview_contracts import PreviewImageKind
 from app.modules.media.sliced_archive import read_archive_image
-from app.modules.media.sliced_gcode import is_container, plate_metadata
+from app.modules.media.sliced_gcode import (
+    is_container,
+    plate_filament_rows,
+    plate_metadata,
+)
 from app.modules.media.three_mf_preview import (
     EmbeddedGcodeError,
     list_embedded_gcode_plates,
     read_embedded_gcode_path,
 )
+from app.modules.media.three_mf_profile import ProjectSlicer
+from app.modules.printing.expenses import budgets
 from app.modules.printing.production_costing import piece_costs
 from app.modules.storage.artifact_content import (
     ArtifactContentError,
@@ -72,15 +78,21 @@ from app.modules.storage.artifact_delivery import (
 )
 from app.modules.storage.delivery_contracts import content_disposition
 from app.modules.storage.storage_backend.runtime import get_backend
-from app.schemas.editing import EditPrecondition
+from app.schemas.editing import EditingBase, EditPrecondition
+from app.schemas.feed_assignments import PlateFilamentRead
 from app.schemas.jobs import DerivativeRead
 from app.schemas.plates import FilePlatesRead, GcodePlateIdentityRead, GcodePlatesRead
 from app.schemas.production_costing import (
+    ArtifactBudgetPreview,
+    ArtifactBudgetPreviewRead,
     ArtifactCostingRead,
     ArtifactCostingUpdate,
     ProductionEstimate,
+    VersionedProductionEstimate,
 )
+from app.schemas.project_conversion import ConversionReview
 from app.schemas.project_profiles import FileProjectProfileRead
+from app.schemas.slicer_links import SlicerLinkRead
 
 logger = get_logger(__name__)
 
@@ -225,9 +237,13 @@ def gcode_plates(
         raise _embedded_gcode_error(exc) from exc
     except (FileNotFoundError, ArtifactContentError) as exc:
         raise HTTPException(status_code=410, detail="file_blob_missing") from exc
+    filaments: dict[int, list[PlateFilamentRead]] = {}
+    for _, number, row in plate_filament_rows(session, {file_id}):
+        filaments.setdefault(number, []).append(PlateFilamentRead(**row.model_dump()))
     return GcodePlatesRead(
         plates=list(numbers),
         plate_metadata=plate_metadata(session, artifact),
+        filaments_by_plate=filaments,
         identities=[
             GcodePlateIdentityRead(
                 number=item.number, name=item.name, object_count=item.object_count
@@ -342,7 +358,7 @@ def archive_image(
 def _costing_file(session: Session, file_id: int, user: User) -> tuple[File, Model]:
     row = session.exec(
         select(File, Model)
-        .join(Model, Model.id == File.model_id)
+        .join(Model, col(Model.id) == col(File.model_id))
         .where(File.id == file_id, live(File), live(Model))
     ).one_or_none()
     if row is None:
@@ -359,11 +375,7 @@ def _costing_file(session: Session, file_id: int, user: User) -> tuple[File, Mod
 def _costing_read(
     session: Session, artifact: File, model: Model, currency: str
 ) -> ArtifactCostingRead:
-    estimate = (
-        ProductionEstimate.model_validate(artifact.production_estimate)
-        if artifact.production_estimate is not None
-        else None
-    )
+    estimate = budgets.saved_estimate(artifact.production_estimate)
     metadata = (
         artifact.file_metadata
         if estimate is None and artifact.file_type == FileType.GCODE
@@ -403,6 +415,45 @@ def get_production_cost(
     return _costing_read(session, artifact, model, runtime_config.currency(session))
 
 
+@router.post(
+    "/{file_id}/production-cost/preview",
+    summary="Preview an Artifact budget",
+    dependencies=[Depends(require_auth)],
+)
+def preview_production_cost(
+    file_id: int,
+    payload: ArtifactBudgetPreview,
+    user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+) -> ArtifactBudgetPreviewRead:
+    with read_snapshot(session):
+        artifact, model = _costing_file(session, file_id, user)
+        rbac.require_collection_role(
+            session, user, model.collection_id, CollectionRole.EDIT
+        )
+        edit_base = EditingBase(
+            edit_epoch=model.edit_epoch, edit_version=model.edit_version
+        )
+        estimate, token = budgets.prepare(
+            session,
+            user,
+            file_id,
+            payload.estimate,
+            payload.budget,
+            budgets.saved_estimate(artifact.production_estimate),
+            runtime_config.currency(session),
+            lock=False,
+            edit_base=edit_base,
+        )
+        return ArtifactBudgetPreviewRead(
+            estimate=estimate,
+            costs=piece_costs(estimate),
+            preview_hash=token,
+            edit_epoch=model.edit_epoch,
+            edit_version=model.edit_version,
+        )
+
+
 @router.put(
     "/{file_id}/production-cost",
     summary="Save a per-piece production estimate",
@@ -416,32 +467,59 @@ def put_production_cost(
     precondition: EditPrecondition = Depends(edit_precondition),
 ) -> ArtifactCostingRead:
     artifact, model = _costing_file(session, file_id, user)
-    if precondition.if_match is None:
+    edit_base = edit_preconditions.expected_base(
+        edit_preconditions.EditKind.MODEL, artifact.model_id, precondition
+    )
+    if edit_base is None:
         raise OperationError(
             "edit_precondition_required", kind=ErrorKind.PRECONDITION_REQUIRED
         )
-    edit_preconditions.claim(session, user, model, precondition)
-    session.refresh(artifact)
-    if artifact.deleted_at is not None or artifact.model_id != model.id:
-        raise OperationError("edit_conflict", kind=ErrorKind.PRECONDITION_FAILED)
-    vault_currency = runtime_config.currency(session)
-    if payload.estimate is None:
-        artifact.production_estimate = None
-    else:
-        currency = (
-            ProductionEstimate.model_validate(artifact.production_estimate).currency
-            if artifact.production_estimate is not None
-            else vault_currency
-        )
-        artifact.production_estimate = ProductionEstimate(
-            **payload.estimate.model_dump(), currency=currency
-        ).model_dump(mode="json")
-    session.add(artifact)
-    session.flush()
-    session.refresh(model)
-    receipt = _costing_read(session, artifact, model, vault_currency)
-    session.commit()
-    return receipt
+    with rollback_on_failure(session):
+        begin_write(session, immediate=True)
+        edit_preconditions.claim(session, user, model, precondition)
+        session.refresh(artifact, with_for_update=True)
+        if artifact.deleted_at is not None or artifact.model_id != model.id:
+            raise OperationError("edit_conflict", kind=ErrorKind.PRECONDITION_FAILED)
+        previous = budgets.saved_estimate(artifact.production_estimate)
+        if (
+            isinstance(previous, VersionedProductionEstimate)
+            and payload.budget_version is None
+        ):
+            raise OperationError(
+                "artifact_budget_version_required", kind=ErrorKind.PRECONDITION_FAILED
+            )
+        vault_currency = runtime_config.currency(session)
+        if payload.estimate is None:
+            artifact.production_estimate = None
+        elif payload.budget is not None:
+            estimate, token = budgets.prepare(
+                session,
+                user,
+                file_id,
+                payload.estimate,
+                payload.budget,
+                previous,
+                vault_currency,
+                lock=True,
+                edit_base=edit_base,
+            )
+            if token != payload.preview_hash:
+                raise OperationError(
+                    "artifact_budget_preview_changed",
+                    kind=ErrorKind.PRECONDITION_FAILED,
+                )
+            artifact.production_estimate = estimate.model_dump(mode="json")
+        else:
+            currency = previous.currency if previous is not None else vault_currency
+            artifact.production_estimate = ProductionEstimate(
+                **payload.estimate.model_dump(), currency=currency
+            ).model_dump(mode="json")
+        session.add(artifact)
+        session.flush()
+        session.refresh(model)
+        receipt = _costing_read(session, artifact, model, vault_currency)
+        session.commit()
+        return receipt
 
 
 @router.get(
@@ -558,25 +636,66 @@ def slicer_download(
 
 
 @router.get(
+    "/{file_id}/slicer/{slicer_token}/project-conversion/{filename}",
+    summary="Login-free download of a converted project for opening in a slicer",
+    description=(
+        "Streams the OrcaSlicer or Bambu Studio project converted for the other "
+        "slicer, as `slicer-url` hands it out. The token governs access as for "
+        "the original; 404 means the conversion is not ready."
+    ),
+)
+def slicer_project_conversion_download(
+    file_id: int,
+    request: Request,
+    slicer_token: str,
+    filename: str,
+    session: Session = Depends(get_session),
+):
+    from app.api.project_conversion_response import slicer_conversion_response
+
+    if not auth.verify_file_download_token(slicer_token, file_id):
+        raise HTTPException(status_code=401, detail="not_authenticated")
+    return slicer_conversion_response(
+        session, _live_file(session, file_id), request, slicer_token
+    )
+
+
+@router.get(
     "/{file_id}/slicer-url",
+    response_model=SlicerLinkRead | ConversionReview,
     summary="Signed, login-free download URL for opening in a slicer",
     description=(
         "Returns a short-lived download URL the slicer (OrcaSlicer, Bambu "
         "Studio, …) can fetch without the user's login session. The token is in "
         "the path and the original filename is last, so the URL ends in the "
-        "file's extension and the slicer detects the format."
+        "file's extension and the slicer detects the format. With `slicer`, an "
+        "OrcaSlicer project opened in Bambu Studio, or a Bambu Studio project "
+        "opened in OrcaSlicer, is converted first: 202 while the conversion is "
+        "prepared and 422 if refused. Once prepared it returns the conversion "
+        "review. Send its digest as `acknowledged_report` for the short-lived "
+        "URL bound to that report."
     ),
+    responses={
+        202: {"description": "The converted project is being prepared"},
+        422: {"description": "The project could not be converted"},
+    },
 )
 @allow_scoped_api_key(ApiKeyOperation.READ)
 def slicer_download_url(
     file_id: int,
+    slicer: ProjectSlicer | None = None,
+    acknowledged_report: str | None = None,
     current_user: User = Depends(require_user),
     session: Session = Depends(get_session),
-) -> dict:
-    f = _accessible_file(session, file_id, current_user)
-    token = auth.create_file_download_token(file_id)
-    name = quote(f.original_filename, safe="")
-    return {"url": f"/api/v1/files/{file_id}/slicer/{token}/{name}"}
+):
+    from app.api.project_conversion_response import slicer_url
+
+    return slicer_url(
+        session,
+        _accessible_file(session, file_id, current_user),
+        slicer,
+        acknowledged_report,
+    )
 
 
 @router.get(
@@ -595,8 +714,12 @@ def file_thumbnail(
         file_id,
         request,
         thumbnail_path=file_row.thumbnail_path,
-        # Only the URL of the current content may be kept without revalidation.
-        immutable=version is not None and request.query_params.get("v") == version,
+        # Only the current content's URL, scoped to this account, may be kept
+        # without revalidation. The browser cache is keyed by URL alone, so the
+        # account keeps another account's cached bytes from answering this one.
+        immutable=version is not None
+        and request.query_params.get("v") == version
+        and request.query_params.get("account") == str(current_user.id),
     )
 
 
@@ -678,6 +801,115 @@ def stl_response(
     from app.api.stl_response import derived_stl_response
 
     return derived_stl_response(session, f, request, purpose)
+
+
+@router.get(
+    "/{file_id}/viewer-mesh",
+    summary="The compact mesh the 3D viewer reads",
+    description=(
+        "The meshoptimizer-encoded mesh derived for the 3D viewer "
+        "(`backend/rust/src/viewer_mesh.rs` documents the layout). A Model's "
+        "`files[].viewer_mesh_url` names it once it is derived; that versioned "
+        "URL, requested for the signed-in account, may be cached without "
+        "revalidation. 404 while none is ready: read `/files/{id}/stl` instead."
+    ),
+)
+def file_viewer_mesh(
+    file_id: int,
+    request: Request,
+    current_user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    f = _accessible_file(session, file_id, current_user)
+    return viewer_mesh_response(session, f, request, account=current_user.id)
+
+
+def viewer_mesh_response(
+    session: Session,
+    f: File,
+    request: Request,
+    purpose: DeliveryPurpose = DeliveryPurpose.TRANSFORMED,
+    *,
+    account: int | None = None,
+):
+    """Serve *f*'s compact viewer mesh, or 404 while none is ready.
+
+    No access checks: authorise the caller first. Only the current version's
+    URL, requested for ``account``, may be kept without revalidation; the
+    browser cache is keyed by URL alone. A public share passes no account.
+    """
+    from app.api.derived_response import stored_output, stored_response
+    from app.modules.library.model_views.viewer_meshes import viewer_mesh_version
+    from app.modules.media.viewer_mesh import MEDIA_TYPE
+
+    row = stored_output(session, f, DerivativeKind.VIEWER_MESH)
+    if row is None:
+        raise HTTPException(status_code=404, detail="viewer_mesh_not_ready")
+    assert row.storage_key is not None
+    return stored_response(
+        row,
+        request,
+        purpose,
+        filename=f"{Path(f.original_filename).stem}.psvm",
+        media_type=MEDIA_TYPE,
+        immutable=account is not None
+        and request.query_params.get("v") == viewer_mesh_version(row.storage_key)
+        and request.query_params.get("account") == str(account),
+    )
+
+
+@router.get(
+    "/{file_id}/canonical-3mf",
+    summary="Download an STL or 3MF Artifact as a compact canonical 3MF",
+    description=(
+        "A geometry-only, Deflate-compressed 3MF in millimetres: one object per "
+        "unique mesh and one build item per placement, without slicer settings, "
+        "thumbnails or metadata. The first request records demand and returns 202 "
+        "while a background Job prepares it; later requests return the package, or "
+        "422 with the reason it could not be made. The original stays unchanged. "
+        "501 means this server was built without the native 3MF writer."
+    ),
+)
+def file_as_canonical_3mf(
+    file_id: int,
+    request: Request,
+    current_user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    from app.api.canonical_3mf_response import canonical_3mf_response
+
+    f = _accessible_file(session, file_id, current_user)
+    return canonical_3mf_response(session, f, request, DeliveryPurpose.DOWNLOAD)
+
+
+@router.get(
+    "/{file_id}/project-conversion",
+    summary="Review or download a converted slicer project",
+    description=(
+        "Returns 202 while a background Job prepares the conversion, or 422 "
+        "with its refusal reason. With `report=true` returns the report and "
+        "digest once ready. To download a project whose report contains lost "
+        "or unverified data, pass its digest as `acknowledged_report`; a missing "
+        "or stale acknowledgement returns 409. 501 means the converter is unavailable."
+    ),
+    responses={
+        200: {"model": ConversionReview, "description": "Conversion review or 3MF"}
+    },
+)
+def file_as_project_conversion(
+    file_id: int,
+    request: Request,
+    report: bool = False,
+    acknowledged_report: str | None = None,
+    current_user: User = Depends(require_user),
+    session: Session = Depends(get_session),
+):
+    from app.api.project_conversion_response import project_conversion_response
+
+    f = _accessible_file(session, file_id, current_user)
+    return project_conversion_response(
+        session, f, request, report=report, acknowledged_report=acknowledged_report
+    )
 
 
 @router.get(

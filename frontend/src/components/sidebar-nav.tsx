@@ -3,6 +3,7 @@
 import {
   Bookmark,
   FolderClosed,
+  House,
   Inbox,
   Keyboard,
   LogIn,
@@ -12,7 +13,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Printer3D } from "@/components/ui/printer-3d";
-import { useState, useSyncExternalStore } from "react";
+import { FilamentSpool } from "@/components/ui/filament-spool";
+import { useState } from "react";
 
 import { DropdownMenu } from "@/components/ui/dropdown-menu";
 import { BrandMark } from "@/components/brand-mark";
@@ -20,16 +22,27 @@ import { WorkspaceMenu } from "@/components/workspace-menu";
 import { useAuth } from "@/lib/auth-context";
 import { useI18n, useUiLocale, type MessageKey } from "@/lib/i18n";
 import { useLibraryStartup } from "@/lib/library-startup-context";
-import { lastVaultHref } from "@/lib/last-collection";
+import {
+  useExplicitLibraryHref,
+  useWorkshopLibraryReturn,
+} from "@/features/workshop-home/library-navigation";
 import { Link } from "@/lib/link";
 import { uiText } from "@/lib/locale";
 import { usePathname, useRouter, useSearchParams } from "@/lib/navigation";
-import { useNavigationShell } from "@/lib/navigation-shell";
+import { useNavigationShell, useWorkspaceTrigger } from "@/lib/navigation-shell";
 import { useInboxCount } from "@/lib/queries/inbox";
 import { openKeyboardShortcuts } from "@/lib/keyboard-commands";
 import { useCollectionsPane } from "@/lib/collections-pane-context";
 
-type RailDestination = "library" | "search" | "inbox" | "printers" | "profiles" | "trash";
+type RailDestination =
+  | "home"
+  | "library"
+  | "search"
+  | "inbox"
+  | "printers"
+  | "materials"
+  | "profiles"
+  | "trash";
 type NavItem = {
   id: RailDestination;
   href: string;
@@ -39,6 +52,7 @@ type NavItem = {
 };
 
 const mainItems: NavItem[] = [
+  { id: "home", href: "/home", labelKey: "workshop.home", icon: House },
   { id: "library", href: "/", labelKey: "Library", icon: FolderClosed },
   { id: "search", href: "/search", labelKey: "Search", icon: Search },
   { id: "inbox", href: "/inbox", labelKey: "nav.inbox", icon: Inbox },
@@ -46,6 +60,13 @@ const mainItems: NavItem[] = [
 
 const utilityItems: NavItem[] = [
   { id: "printers", href: "/printers", labelKey: "nav.printers", icon: Printer3D, adminOnly: true },
+  {
+    id: "materials",
+    href: "/materials",
+    labelKey: "nav.materials",
+    icon: FilamentSpool,
+    adminOnly: true,
+  },
   { id: "profiles", href: "/profiles", labelKey: "nav.profiles", icon: FileSliders },
   {
     id: "trash",
@@ -56,13 +77,8 @@ const utilityItems: NavItem[] = [
   },
 ];
 
-function subscribeLastVaultHref(onStoreChange: () => void): () => void {
-  window.addEventListener("storage", onStoreChange);
-  return () => window.removeEventListener("storage", onStoreChange);
-}
-
 /** Compact desktop navigation; the mobile navigation owns the same destinations on phones. */
-export function SidebarNav() {
+export function SidebarNav({ canBrowsePrinters = false }: { canBrowsePrinters?: boolean } = {}) {
   useUiLocale();
   const pathname = usePathname();
   const params = useSearchParams();
@@ -73,10 +89,15 @@ export function SidebarNav() {
   const pane = useCollectionsPane();
   const { requestSavedViews, savedViewsOpen, savedViewsAvailable, attachSavedViews } =
     useNavigationShell();
-  const inbox = useInboxCount(user !== null && startup.canLoad("inbox"));
-  const pendingCount = user ? (inbox.data ?? 0) : 0;
-  const homeHref = useSyncExternalStore(subscribeLastVaultHref, lastVaultHref);
+  const inbox = useInboxCount(pathname !== "/home" && user !== null && startup.canLoad("inbox"));
+  const pendingCount = user && pathname !== "/home" ? (inbox.data ?? 0) : 0;
+  const homeHref = useWorkshopLibraryReturn();
+  const libraryHref = useExplicitLibraryHref();
   const [accountOpen, setAccountOpen] = useState(false);
+  const { ref: accountTriggerRef, onOpenChange: onAccountChange } = useWorkspaceTrigger(
+    "rail",
+    setAccountOpen,
+  );
 
   async function handleLogout() {
     await logout();
@@ -86,6 +107,8 @@ export function SidebarNav() {
 
   function isActive(id: RailDestination) {
     switch (id) {
+      case "home":
+        return pathname === "/home";
       case "library":
         if (pane?.open) return pane.mode === "collections" && !savedViewsOpen;
         return (
@@ -100,6 +123,8 @@ export function SidebarNav() {
         return pathname.startsWith("/inbox");
       case "printers":
         return pathname.startsWith("/printers");
+      case "materials":
+        return pathname === "/materials" || pathname === "/materials/";
       case "profiles":
         return pathname.startsWith("/profiles");
       case "trash":
@@ -115,13 +140,15 @@ export function SidebarNav() {
     }`;
 
   function itemLink(item: NavItem) {
-    if (item.adminOnly && !user?.is_superuser) return null;
+    if (item.adminOnly && !user?.is_superuser && !(item.id === "printers" && canBrowsePrinters))
+      return null;
+    const href = item.id === "library" ? libraryHref : item.href;
     const label = t(item.labelKey);
     const active = isActive(item.id);
     return (
       <a
         key={item.id}
-        href={item.href}
+        href={href}
         title={label}
         aria-current={
           item.id === "search"
@@ -157,6 +184,10 @@ export function SidebarNav() {
           )
             return;
           event.preventDefault();
+          if (pathname === "/home") {
+            router.push(href);
+            return;
+          }
           if (item.id === "search") {
             if (pane) pane.showSearch();
             else router.push("/");
@@ -169,7 +200,7 @@ export function SidebarNav() {
             else pane.showPending();
             return;
           }
-          router.push(item.href);
+          router.push(href);
         }}
       >
         <item.icon className="h-5 w-5" strokeWidth={1.6} aria-hidden />
@@ -187,7 +218,7 @@ export function SidebarNav() {
     <>
       <nav
         aria-label={uiText("Navigation")}
-        className="hidden h-full w-rail shrink-0 flex-col items-center gap-1 border-r border-border bg-rail py-2.5 md:flex"
+        className="hidden h-full w-rail shrink-0 flex-col items-center gap-1 overflow-y-auto overscroll-contain border-r border-border bg-rail py-2.5 [scrollbar-width:none] md:flex"
       >
         <Link
           href={homeHref}
@@ -196,7 +227,7 @@ export function SidebarNav() {
         >
           <BrandMark className="size-7.5" />
         </Link>
-        <div className="flex min-h-0 flex-1 flex-col items-center gap-1">
+        <div className="flex grow flex-col items-center gap-1">
           {mainItems.map(itemLink)}
           <div ref={attachSavedViews}>
             {!savedViewsAvailable && (
@@ -231,7 +262,7 @@ export function SidebarNav() {
             type="button"
             title={uiText("Keyboard shortcuts")}
             aria-label={uiText("Keyboard shortcuts")}
-            className={railClass(false)}
+            className={`${railClass(false)} max-xl:hidden pointer-coarse:hidden`}
             onClick={openKeyboardShortcuts}
           >
             <Keyboard className="h-5 w-5" strokeWidth={1.6} aria-hidden />
@@ -239,13 +270,14 @@ export function SidebarNav() {
           {user ? (
             <DropdownMenu
               open={accountOpen}
-              onOpenChange={setAccountOpen}
+              onOpenChange={onAccountChange}
               align="start"
               role="menu"
               portal
               contentClassName="desktop-workspace-popover"
               trigger={
                 <button
+                  ref={accountTriggerRef}
                   type="button"
                   data-menu-trigger
                   aria-label={t("nav.myWorkspace")}

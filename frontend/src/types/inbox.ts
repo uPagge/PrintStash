@@ -1,3 +1,10 @@
+export interface WorkshopImport {
+  id: number;
+  display_title: string | null;
+  state: Extract<InboxItemState, "review" | "failed">;
+  updated_at: string;
+}
+
 export type InboxItemState =
   | "captured"
   | "resolving"
@@ -96,6 +103,8 @@ export interface InboxItem {
   manifest: InboxManifest;
   target_collection_id: number | null;
   requested_tags: string[];
+  /** The stored manifest or tags are damaged; import, edit, and retry refuse the item. */
+  data_unreadable: boolean;
   job_id: string | null;
   resulting_model_id: number | null;
   results: InboxItemResult[];

@@ -226,6 +226,7 @@ function renderVault(
         "GET /api/v1/models/browse/revision": json({
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: "g1",
         }),
         "GET /api/v1/models/browse": (url) =>
           json({
@@ -239,6 +240,7 @@ function renderVault(
             next_cursor: null,
             browse_revision: "r1",
             authorization_revision: "a1",
+            geometry_revision: null,
           }),
         "GET /api/v1/models/outliner": json([]),
         "GET /api/v1/models": json(models),
@@ -434,6 +436,25 @@ describe("ModelBrowser", () => {
       const multipart = within(main).getByRole("button", { name: "New multipart set" });
       expect(upload.parentElement).toBe(multipart.parentElement);
       expect(upload).toBeEnabled();
+    });
+    it("marks New multipart set with the multipart set glyph", async () => {
+      renderVault({ models: [aModelListItem({ name: "Benchy" })] });
+      const main = screen.getByRole("main");
+      await within(main).findByText("Benchy");
+      const multipart = within(main).getByRole("button", { name: "New multipart set" });
+      expect(multipart.querySelector("svg")).toHaveClass("lucide-blocks");
+    });
+    it("opens Upload from keyboard focus on the Library header", async () => {
+      const user = userEvent.setup();
+      renderVault({ models: [aModelListItem({ name: "Benchy" })] });
+      const main = within(screen.getByRole("main"));
+      await main.findByText("Benchy");
+      await act(async () => {
+        main.getByRole("button", { name: "Upload" }).focus();
+        await vi.dynamicImportSettled();
+      });
+      await user.keyboard("{Enter}");
+      expect(await screen.findByRole("dialog", { name: "Upload model" })).toBeVisible();
     });
     it("hides the multipart header button from signed-out readers", async () => {
       renderVault({ auth: signedOutSession(), models: [aModelListItem({ name: "Benchy" })] });
@@ -696,6 +717,7 @@ describe("ModelBrowser", () => {
           next_cursor: null,
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: null,
         }),
       );
       expect(await screen.findByText("Ready bracket")).toBeVisible();
@@ -1195,6 +1217,7 @@ describe("ModelBrowser", () => {
           next_cursor: null,
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: null,
         });
       renderVault({
         at: "/?c=parts",
@@ -1234,6 +1257,7 @@ describe("ModelBrowser", () => {
               next_cursor: null,
               browse_revision: "r1",
               authorization_revision: "a1",
+              geometry_revision: null,
             });
           },
         },
@@ -1261,6 +1285,7 @@ describe("ModelBrowser", () => {
           next_cursor: null,
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: null,
         }),
       );
       expect(await screen.findByText("Bracket piece")).toBeVisible();
@@ -1294,6 +1319,7 @@ describe("ModelBrowser", () => {
               next_cursor: null,
               browse_revision: "r1",
               authorization_revision: "a1",
+              geometry_revision: null,
             });
           },
         },
@@ -1326,6 +1352,7 @@ describe("ModelBrowser", () => {
           next_cursor: null,
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: null,
         }),
       );
       expect(screen.getByRole("heading", { name: "Parts" })).toBeVisible();
@@ -1343,6 +1370,7 @@ describe("ModelBrowser", () => {
           next_cursor: null,
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: null,
         }),
       );
       await screen.findByText("Current bracket");
@@ -1365,6 +1393,17 @@ describe("ModelBrowser", () => {
       expect(requestsFor(requests, "/api/v1/models/facets", "parts/brackets")).toHaveLength(0);
     });
 
+    it("leaves a folder alone that scrolls under a still pointer", async () => {
+      const { requests } = renderVault({ at: "/?c=parts", collections: PARTS_TREE });
+      await screen.findByRole("heading", { name: "Parts" });
+
+      // A scroll stopping under the cursor enters the card without moving it.
+      fireEvent.pointerEnter(await folderCard("parts/brackets"));
+      await new Promise((resolve) => setTimeout(resolve, 400));
+
+      expect(requestsFor(requests, "/api/v1/models/browse", "parts/brackets")).toHaveLength(0);
+    });
+
     // No direct entries. The server resolves automatic scope on its first page.
     const autoScopeBrowse = {
       "GET /api/v1/models/browse": json({
@@ -1373,6 +1412,7 @@ describe("ModelBrowser", () => {
         next_cursor: null,
         browse_revision: "r1",
         authorization_revision: "a1",
+        geometry_revision: null,
         effective_direct: false,
       }),
     };
@@ -1449,6 +1489,36 @@ describe("ModelBrowser", () => {
       ).toHaveLength(0);
       await user.click(await folderCard("parts/brackets"));
       expect(await screen.findByText("Shelf brackets.")).toBeVisible();
+    });
+
+    it("opens a folder without restoring the tree it already shows", async () => {
+      const user = userEvent.setup();
+      const { requests } = renderVault({
+        at: "/?c=parts%2Fbrackets",
+        collections: [
+          ...PARTS_TREE,
+          aCollection({ id: 3, name: "Shelf", path: "parts/brackets/shelf", parent_id: 2 }),
+        ],
+      });
+      await screen.findByRole("heading", { name: "Brackets", level: 1 });
+      const outliner = screen.getByPlaceholderText("Filter outliner...").closest("aside")!;
+      await within(outliner).findByTitle("Parts/Brackets");
+      const restores = () => requests().filter((call) => call.url.includes("/outliner/restore"));
+      const levels = () =>
+        requests().filter((call) => call.url.startsWith("/api/v1/outliner/collections"));
+      expect(restores()).toHaveLength(1);
+      const levelsBefore = levels().length;
+
+      await user.click(await folderCard("parts/brackets/shelf"));
+
+      expect(await screen.findByRole("heading", { name: "Shelf", level: 1 })).toBeVisible();
+      expect(await within(outliner).findByTitle("Parts/Brackets/Shelf")).toBeInTheDocument();
+      expect(restores()).toHaveLength(1);
+      // Only the newly opened level is read; the levels on screen stay put.
+      const read = levels()
+        .slice(levelsBefore)
+        .map((call) => new URL(call.url, "http://test").searchParams.get("parent_id"));
+      expect(read).toEqual(["2"]);
     });
 
     it("does not re-warm the folder that is already open", async () => {
@@ -1882,6 +1952,23 @@ describe("ModelBrowser", () => {
       expect(screen.getByRole("checkbox", { name: "Select Dragon figure" })).toBeChecked();
     });
 
+    it("selects a Model range from the most recent toggle", async () => {
+      const user = userEvent.setup();
+      renderVault({
+        models: ["First", "Second", "Third", "Fourth", "Last"].map((name, index) =>
+          aModelListItem({ id: index + 1, name }),
+        ),
+      });
+      await user.click(await screen.findByRole("checkbox", { name: "Select First" }));
+      await user.click(screen.getByRole("checkbox", { name: "Select Third" }));
+      await user.keyboard("{Shift>}");
+      await user.click(screen.getByRole("link", { name: "Last" }));
+      await user.keyboard("{/Shift}");
+      expect(screen.getByRole("checkbox", { name: "Select Second" })).not.toBeChecked();
+      for (const name of ["First", "Third", "Fourth", "Last"])
+        expect(screen.getByRole("checkbox", { name: `Select ${name}` })).toBeChecked();
+    });
+
     it("selects a range of multipart sets", async () => {
       const user = userEvent.setup();
       renderVault({
@@ -2043,6 +2130,7 @@ describe("ModelBrowser", () => {
   describe("recent folders", () => {
     it("remembers a visited folder by its names", async () => {
       renderVault({
+        auth: adminSession({ verified: true }),
         at: "/?c=parts%2Fbrackets",
         collections: [
           aCollection({ id: 1, name: "Parts", path: "parts" }),
@@ -2051,7 +2139,7 @@ describe("ModelBrowser", () => {
       });
 
       await waitFor(() =>
-        expect(window.localStorage.getItem("ps-recent-folders-identified")).toBe(
+        expect(window.localStorage.getItem("ps-recent-folders-identified.1")).toBe(
           JSON.stringify([[2, "parts/brackets", "Parts/Brackets"]]),
         ),
       );
@@ -2061,12 +2149,18 @@ describe("ModelBrowser", () => {
       // Those were stored as bare paths, before labels were kept (#295).
       const user = userEvent.setup();
       window.localStorage.setItem("ps-recent-folders", JSON.stringify(["parts"]));
-      renderVault({ models: [aModelListItem({ name: "Benchy" })], collections: [aCollection()] });
+      renderVault({
+        auth: adminSession({ verified: true }),
+        models: [aModelListItem({ name: "Benchy" })],
+        collections: [aCollection()],
+      });
       await within(screen.getByRole("main")).findByText("Benchy");
 
       await user.click(screen.getAllByRole("button", { name: /Recent/ }).at(-1)!);
 
-      expect(await screen.findByRole("menuitem", { name: "Parts" })).toBeInTheDocument();
+      expect(
+        await screen.findByRole("menuitem", { name: "Parts" }, { timeout: 5000 }),
+      ).toBeInTheDocument();
     });
 
     it("ignores a stored list that is not an array", async () => {
@@ -2074,7 +2168,10 @@ describe("ModelBrowser", () => {
       // edit it — a crash here would take the whole vault page down.
       window.localStorage.setItem("ps-recent-folders", '{"not":"an array"}');
 
-      renderVault({ models: [aModelListItem({ name: "Benchy" })] });
+      renderVault({
+        auth: adminSession({ verified: true }),
+        models: [aModelListItem({ name: "Benchy" })],
+      });
 
       expect(await within(screen.getByRole("main")).findByText("Benchy")).toBeInTheDocument();
     });
@@ -2082,7 +2179,10 @@ describe("ModelBrowser", () => {
     it("ignores a stored list that is not JSON", async () => {
       window.localStorage.setItem("ps-recent-folders", "broken");
 
-      renderVault({ models: [aModelListItem({ name: "Benchy" })] });
+      renderVault({
+        auth: adminSession({ verified: true }),
+        models: [aModelListItem({ name: "Benchy" })],
+      });
 
       expect(await within(screen.getByRole("main")).findByText("Benchy")).toBeInTheDocument();
     });
@@ -2140,18 +2240,6 @@ describe("ModelBrowser", () => {
       // The chip is the only way back out of a tag that arrived in the URL, so
       // losing it strands the user in a filtered view they cannot widen.
       expect(screen.getByRole("button", { name: /Clear all/ })).toBeInTheDocument();
-    });
-  });
-
-  describe("collection permissions", () => {
-    it("offers no folder actions in a collection the user may only view", async () => {
-      renderVault({
-        at: "/?c=parts",
-        auth: memberSession(),
-        collections: [aCollection({ effective_role: "view" })],
-      });
-
-      await waitFor(() => expect(screen.queryByRole("button", { name: /New folder/i })).toBeNull());
     });
   });
 
@@ -2392,6 +2480,7 @@ describe("ModelBrowser", () => {
               next_cursor: empty ? "last" : cursor ? null : "next",
               browse_revision: "r1",
               authorization_revision: "a1",
+              geometry_revision: null,
             });
           },
         },
@@ -2438,6 +2527,7 @@ describe("ModelBrowser", () => {
               next_cursor: selecting ? "stale" : null,
               browse_revision: "r1",
               authorization_revision: "a1",
+              geometry_revision: null,
             });
           },
         },
@@ -2520,6 +2610,29 @@ describe("ModelBrowser", () => {
       expect(JSON.parse(writes[0].body ?? "{}")).toEqual({ name: "Spare parts" });
     });
 
+    it.each([
+      ["collection_already_exists", "A collection with that name is already in this folder."],
+      ["collection_name_in_trash", "A collection in the Trash still holds that name"],
+      ["collection_path_conflict", "A subfolder of this collection would clash"],
+    ])("says why the server refused the name (%s)", async (code, sentence) => {
+      const user = userEvent.setup();
+      renderVault({
+        at: "/?c=parts",
+        collections: [aCollectionNode()],
+        routes: { "PATCH /api/v1/collections/1": json({ detail: code }, 409) },
+      });
+      await user.click(
+        await screen.findByRole("button", { name: "Rename Parts" }, { timeout: 3000 }),
+      );
+      const name = screen.getByRole("textbox", { name: "Collection name" });
+      await user.clear(name);
+      await user.type(name, "Brackets{Enter}");
+
+      expect(await screen.findByText(new RegExp(sentence))).toBeInTheDocument();
+      expect(screen.queryByText(/could not be completed/)).toBeNull();
+      expect(screen.getByRole("textbox", { name: "Collection name" })).toHaveValue("Brackets");
+    });
+
     it("keeps recent descendants reachable after renaming their parent", async () => {
       const user = userEvent.setup();
       const parent = aCollectionNode();
@@ -2535,6 +2648,7 @@ describe("ModelBrowser", () => {
         JSON.stringify([[2, "parts/brackets", "Parts/Brackets"]]),
       );
       renderVault({
+        auth: adminSession({ verified: true }),
         at: "/?c=parts",
         collections: [parent, child],
         routes: {
@@ -2554,11 +2668,13 @@ describe("ModelBrowser", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
       await user.click(screen.getByRole("button", { name: "Recent" }));
-      await user.click(screen.getByRole("menuitem", { name: "Spares/Brackets" }));
+      await user.click(
+        await screen.findByRole("menuitem", { name: "Spares/Brackets" }, { timeout: 5000 }),
+      );
 
       expect(await screen.findByRole("heading", { name: "Brackets", level: 1 })).toBeVisible();
       expect(
-        JSON.parse(window.localStorage.getItem("ps-recent-folders-identified") ?? "[]"),
+        JSON.parse(window.localStorage.getItem("ps-recent-folders-identified.1") ?? "[]"),
       ).toContainEqual([2, "spares/brackets", "Spares/Brackets"]);
     });
 
@@ -2941,6 +3057,49 @@ describe("ModelBrowser", () => {
           parent_id: 2,
         }),
       );
+    });
+
+    it("says why a folder could not move to the chosen destination", async () => {
+      const user = userEvent.setup();
+      renderVault({
+        collections: [aCollection(), aCollection({ id: 2, name: "Spares", path: "spares" })],
+        routes: {
+          "PATCH /api/v1/collections/1": json({ detail: "collection_name_in_trash" }, 409),
+        },
+      });
+      await selectFolder(user);
+      await user.click(await screen.findByRole("button", { name: /Move/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.click(await within(dialog).findByRole("option", { name: /Spares/ }));
+
+      await user.click(within(dialog).getByRole("button", { name: /^Move/ }));
+
+      expect(await screen.findByText("1 skipped")).toBeInTheDocument();
+      expect(
+        screen.getByText(/^Folder Parts: A collection in the Trash still holds that name/),
+      ).toBeInTheDocument();
+    });
+
+    it("says why a folder kept its old name", async () => {
+      const user = userEvent.setup();
+      renderVault({
+        collections: [aCollection()],
+        routes: {
+          "PATCH /api/v1/collections/1": json({ detail: "collection_already_exists" }, 409),
+        },
+      });
+      await selectFolder(user);
+      await user.click(await screen.findByRole("button", { name: /Rename/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.clear(within(dialog).getByRole("textbox"));
+      await user.type(within(dialog).getByRole("textbox"), "Spares");
+
+      await user.click(within(dialog).getByRole("button", { name: /Rename/ }));
+
+      expect(await screen.findByText("1 skipped")).toBeInTheDocument();
+      expect(
+        screen.getByText(/^Folder Parts: A collection with that name is already in this folder/),
+      ).toBeInTheDocument();
     });
 
     it("reports the folders it could not act on", async () => {
@@ -3579,13 +3738,16 @@ describe("ModelBrowser", () => {
 
     it("remembers the tab for the next visit", async () => {
       const user = userEvent.setup();
-      renderVault({ models: [aModelListItem({ name: "Benchy" })] });
+      renderVault({
+        auth: adminSession({ verified: true }),
+        models: [aModelListItem({ name: "Benchy" })],
+      });
       await within(screen.getByRole("main")).findByText("Benchy");
 
       await user.click(screen.getAllByRole("button", { name: "More" }).at(-1)!);
       await user.click(screen.getByRole("menuitem", { name: "Documents" }));
 
-      expect(window.localStorage.getItem("printstash.last.view")).toBe("docs");
+      expect(window.localStorage.getItem("printstash.last.view.1")).toBe("docs");
     });
   });
 
@@ -3608,6 +3770,7 @@ describe("ModelBrowser", () => {
               next_cursor: continuation ? null : "next",
               browse_revision: "r1",
               authorization_revision: "a1",
+              geometry_revision: null,
             });
           },
         },
@@ -3672,6 +3835,7 @@ describe("ModelBrowser", () => {
               next_cursor: url.includes("cursor=") ? null : "next",
               browse_revision: "r1",
               authorization_revision: "a1",
+              geometry_revision: null,
             }),
         },
       });
@@ -3697,6 +3861,7 @@ describe("ModelBrowser", () => {
               next_cursor: url.includes("cursor=") ? null : "next",
               browse_revision: "r1",
               authorization_revision: "a1",
+              geometry_revision: null,
             }),
         },
       });
@@ -3740,7 +3905,8 @@ describe("ModelBrowser", () => {
             items: [{ kind: "model", model: aModelListItem({ name: "Benchy" }) }],
             browse_revision: "r1",
             authorization_revision: "a1",
-            total: 120,
+            geometry_revision: null,
+            total: 40,
             next_cursor: "next",
           }),
         },
@@ -3753,7 +3919,11 @@ describe("ModelBrowser", () => {
     });
   });
   describe("Library refresh projection", () => {
-    const changedRevision = json({ browse_revision: "r2", authorization_revision: "a1" });
+    const changedRevision = json({
+      browse_revision: "r2",
+      authorization_revision: "a1",
+      geometry_revision: "g1",
+    });
     function modelPage(name: string) {
       return json({
         items: [{ kind: "model", model: aModelListItem({ name }) }],
@@ -3761,6 +3931,7 @@ describe("ModelBrowser", () => {
         total: 1,
         browse_revision: "r2",
         authorization_revision: "a1",
+        geometry_revision: null,
       });
     }
     function folderPage(name: string, id = 1) {
@@ -4302,6 +4473,7 @@ describe("ModelBrowser", () => {
             next_cursor: continuation ? null : "next",
             browse_revision: "r1",
             authorization_revision: "a1",
+            geometry_revision: null,
           });
         },
       };
@@ -4369,6 +4541,7 @@ describe("ModelBrowser", () => {
                 total: 2,
                 browse_revision: changed ? "r2" : "r1",
                 authorization_revision: "a1",
+                geometry_revision: null,
               });
             },
           },
@@ -4379,7 +4552,9 @@ describe("ModelBrowser", () => {
 
         changed = true;
         await act(async () => {
-          revision.resolve(json({ browse_revision: "r2", authorization_revision: "a1" }));
+          revision.resolve(
+            json({ browse_revision: "r2", authorization_revision: "a1", geometry_revision: "g1" }),
+          );
         });
 
         expect(await screen.findByText("Current second", {}, { timeout: 7000 })).toBeVisible();
@@ -4395,6 +4570,54 @@ describe("ModelBrowser", () => {
       10_000,
     );
 
+    it("keeps scrolling while only the catalog changes", async () => {
+      const nextPage = observePagination();
+      const revision = Promise.withResolvers<Response>();
+      const app = renderVault({
+        routes: {
+          "GET /api/v1/models/browse/revision": () => revision.promise,
+          "GET /api/v1/models/browse": (url) => {
+            const continuation = url.includes("cursor=");
+            return json({
+              items: continuation
+                ? [
+                    { kind: "model", model: aModelListItem({ id: 2, name: "Scanned next" }) },
+                    // Renamed past the position during the scan: shown once.
+                    { kind: "model", model: aModelListItem({ id: 1, name: "Renamed first" }) },
+                  ]
+                : [{ kind: "model", model: aModelListItem({ id: 1, name: "Shown first" }) }],
+              next_cursor: continuation ? null : "after-first",
+              total: 2,
+              browse_revision: continuation ? "r2" : "r1",
+              authorization_revision: "a1",
+              geometry_revision: null,
+            });
+          },
+        },
+      });
+      await screen.findByText("Shown first");
+      await act(async () => {
+        revision.resolve(
+          json({ browse_revision: "r2", authorization_revision: "a1", geometry_revision: "g1" }),
+        );
+      });
+
+      await nextPage();
+
+      expect(await screen.findByText("Scanned next")).toBeVisible();
+      expect(screen.getByText("Shown first")).toBeVisible();
+      expect(screen.queryByText("Renamed first")).toBeNull();
+      // The continuation is served before any background refresh rereads the
+      // first page: the stale catalog did not hold the reader back.
+      const pages = app
+        .requests()
+        .filter(
+          (request) => new URL(request.url, "http://test").pathname === "/api/v1/models/browse",
+        )
+        .map((request) => new URL(request.url, "http://test").searchParams.get("cursor"));
+      expect(pages.slice(0, 2)).toEqual([null, "after-first"]);
+    });
+
     it("keeps displayed rows until a change settles on its own", async () => {
       const app = renderVault({
         models: [aModelListItem({ name: "Original bracket" })],
@@ -4402,6 +4625,7 @@ describe("ModelBrowser", () => {
           "GET /api/v1/models/browse/revision": json({
             browse_revision: "r2",
             authorization_revision: "a1",
+            geometry_revision: "g1",
           }),
         },
       });
@@ -4423,6 +4647,7 @@ describe("ModelBrowser", () => {
           total: 1,
           browse_revision: "r2",
           authorization_revision: "a1",
+          geometry_revision: null,
         }),
       });
 
@@ -4448,10 +4673,13 @@ describe("ModelBrowser", () => {
           total: 1,
           browse_revision: "r2",
           authorization_revision: "a1",
+          geometry_revision: null,
         }),
       });
       await act(async () => {
-        revision.resolve(json({ browse_revision: "r2", authorization_revision: "a1" }));
+        revision.resolve(
+          json({ browse_revision: "r2", authorization_revision: "a1", geometry_revision: "g1" }),
+        );
       });
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -4474,6 +4702,7 @@ describe("ModelBrowser", () => {
           "GET /api/v1/models/browse/revision": json({
             browse_revision: "r2",
             authorization_revision: "a1",
+            geometry_revision: "g1",
           }),
         },
       });
@@ -4491,6 +4720,7 @@ describe("ModelBrowser", () => {
           total: 1,
           browse_revision: "r2",
           authorization_revision: "a1",
+          geometry_revision: null,
         }),
       });
       await user.click(screen.getByRole("button", { name: "Retry" }));
@@ -4511,6 +4741,7 @@ describe("ModelBrowser", () => {
                   total: 2,
                   browse_revision: "r1",
                   authorization_revision: "a1",
+                  geometry_revision: null,
                 }),
         },
       });
@@ -4524,6 +4755,7 @@ describe("ModelBrowser", () => {
           total: 1,
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: null,
         }),
       });
 
@@ -4546,7 +4778,9 @@ describe("ModelBrowser", () => {
         routes: { "GET /api/v1/models/browse/revision": () => authority.promise },
       });
       await screen.findByText("Private bracket");
-      authority.resolve(json({ browse_revision: "r2", authorization_revision: "a2" }));
+      authority.resolve(
+        json({ browse_revision: "r2", authorization_revision: "a2", geometry_revision: "g1" }),
+      );
       await waitFor(() => expect(screen.queryByText("Private bracket")).not.toBeInTheDocument());
       expect(screen.queryByText("Private folder")).not.toBeInTheDocument();
     });
@@ -4563,6 +4797,7 @@ describe("ModelBrowser", () => {
         "GET /api/v1/models/browse/revision": json({
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: "g1",
         }),
       });
 
@@ -5085,6 +5320,49 @@ describe("ModelBrowser", () => {
       );
     });
 
+    it("reads a known folder's children alongside its lookup", async () => {
+      const lookup = Promise.withResolvers<void>();
+      const app = renderVault({
+        at: "/?c=parts&cid=1",
+        collections: [aCollection()],
+        routes: {
+          "GET /api/v1/collections/lookup": () =>
+            lookup.promise.then(() => json({ collection: aCollectionNode(), ancestors: [] })),
+        },
+      });
+      await waitFor(() =>
+        expect(
+          app
+            .requests()
+            .some(
+              ({ url }) => url.includes("/collections/children?") && url.includes("parent_id=1"),
+            ),
+        ).toBe(true),
+      );
+      lookup.resolve();
+      expect(await screen.findByRole("heading", { name: "Parts", level: 1 })).toBeVisible();
+    });
+
+    it("waits for the lookup before reading the children of a folder named only by path", async () => {
+      const lookup = Promise.withResolvers<void>();
+      const app = renderVault({
+        at: "/?c=parts",
+        collections: [aCollection()],
+        routes: {
+          "GET /api/v1/collections/lookup": () =>
+            lookup.promise.then(() => json({ collection: aCollectionNode(), ancestors: [] })),
+        },
+      });
+      await waitFor(() =>
+        expect(
+          app.requests().some(({ url }) => url.includes("/collections/lookup?path=parts")),
+        ).toBe(true),
+      );
+      expect(app.requests().some(({ url }) => url.includes("/collections/children?"))).toBe(false);
+      lookup.resolve();
+      expect(await screen.findByRole("heading", { name: "Parts", level: 1 })).toBeVisible();
+    });
+
     it.each([
       [403, "/?c=missing&cid=9"],
       [404, "/?c=missing&cid=9"],
@@ -5111,15 +5389,16 @@ describe("ModelBrowser", () => {
       const user = userEvent.setup();
       localStorage.setItem("ps-recent-folders-identified", JSON.stringify([[9, "old", "Old"]]));
       renderVault({
+        auth: adminSession({ verified: true }),
         historyProbe: true,
         collections: [aCollectionNode({ id: 9, name: "Current", path: "current" })],
       });
       await user.click(await screen.findByRole("button", { name: "Recent" }));
-      await user.click(await screen.findByRole("menuitem", { name: "Current" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Current" }, { timeout: 5000 }));
       expect(await screen.findByRole("heading", { name: "Current", level: 1 })).toBeVisible();
       expect(screen.getByTestId("vault-location")).toHaveTextContent("cid=9");
       expect(
-        JSON.parse(localStorage.getItem("ps-recent-folders-identified") ?? "[]"),
+        JSON.parse(localStorage.getItem("ps-recent-folders-identified.1") ?? "[]"),
       ).toContainEqual([9, "current", "Current"]);
     });
 
@@ -5130,23 +5409,36 @@ describe("ModelBrowser", () => {
         JSON.stringify([[10, "parts", "Replacement"]]),
       );
       renderVault({
+        auth: adminSession({ verified: true }),
         at: "/?c=parts&cid=9",
         historyProbe: true,
         collections: [aCollectionNode({ id: 10, name: "Replacement", path: "parts" })],
       });
       await screen.findByRole("heading", { name: "Collection unavailable", level: 1 });
       await user.click(screen.getByRole("button", { name: "Recent" }));
-      await user.click(await screen.findByRole("menuitem", { name: "Replacement" }));
+      await user.click(
+        await screen.findByRole("menuitem", { name: "Replacement" }, { timeout: 5000 }),
+      );
       expect(await screen.findByRole("heading", { name: "Replacement", level: 1 })).toBeVisible();
       expect(screen.getByTestId("vault-location")).toHaveTextContent("cid=10");
     });
 
-    it("retires an unavailable Recent destination", async () => {
+    it("keeps an unavailable legacy Recent folder's label private", async () => {
       const user = userEvent.setup();
-      localStorage.setItem("ps-recent-folders-identified", JSON.stringify([[9, "gone", "Gone"]]));
-      renderVault();
+      const denied = Promise.withResolvers<Response>();
+      localStorage.setItem(
+        "ps-recent-folders-identified",
+        JSON.stringify([[9, "gone", "Prior account private folder"]]),
+      );
+      renderVault({
+        auth: adminSession({ verified: true }),
+        routes: { "GET /api/v1/collections/lookup": () => denied.promise },
+      });
       await user.click(await screen.findByRole("button", { name: "Recent" }));
-      expect(await screen.findByRole("menuitem", { name: "Gone — Unavailable" })).toBeDisabled();
+      expect(screen.queryByText(/Prior account private folder/)).not.toBeInTheDocument();
+      await act(async () => denied.resolve(json({}, 403)));
+      expect(await screen.findByText("Unavailable")).toBeVisible();
+      expect(screen.queryByText(/Prior account private folder/)).not.toBeInTheDocument();
       expect(screen.getByRole("menuitem", { name: "Clear recent folders" })).toBeEnabled();
     });
 

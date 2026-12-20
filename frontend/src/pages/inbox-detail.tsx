@@ -297,6 +297,9 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
   };
   const title = capturedTitle(item) || item.source_hostname || t("inbox.pendingImport");
   const sourceUrl = item.source_url ? safeHttpUrl(item.source_url) : null;
+  // A damaged item may have no failure code yet; it still cannot be imported.
+  const problem =
+    item.error_code ?? (item.data_unreadable ? "pending_import_data_unreadable" : null);
   const selectedFiles = choices.filter((file) => selected.includes(file.id));
   const selectedBytes = selectedFiles.reduce((total, file) => total + (file.size ?? 0), 0);
   const allSelected = choices.length > 0 && selected.length === choices.length;
@@ -383,13 +386,13 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
             </Button>
           </div>
         </div>
-        {item.error_code && (
+        {problem && (
           <div
             role="alert"
             className="mx-5 mb-5 flex flex-wrap items-center gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
           >
             <span className="min-w-0 flex-1">
-              {getErrorMessage(item.error_code)}
+              {getErrorMessage(problem)}
               {item.error_code === "staging_expired" && sourceUrl && (
                 <a className="ml-2 underline" href={sourceUrl} target="_blank" rel="noreferrer">
                   {uiText("Return to the source and capture the files again")}
@@ -436,12 +439,15 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                 </Button>
               </CardHeader>
               <CardContent className="p-0">
-                <fieldset aria-label={t("inbox.filesToImport")}>
+                <fieldset
+                  aria-label={t("inbox.filesToImport")}
+                  className="@container/files min-w-0"
+                >
                   <div className="divide-y divide-border/70">
                     {choices.map((file) => (
                       <label
                         key={file.id}
-                        className="flex cursor-action items-center gap-3 px-5 py-4 hover:bg-muted/50"
+                        className="grid cursor-action grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 px-5 py-4 hover:bg-muted/50 @min-[24rem]/files:grid-cols-[auto_minmax(0,1fr)_auto]"
                       >
                         <Checkbox
                           checked={selected.includes(file.id)}
@@ -449,14 +455,14 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                           ariaLabel={t("inbox.selectFile", { name: file.name })}
                         />
 
-                        <div className="min-w-0 flex-1 text-sm font-medium">
-                          <span className="block truncate">{file.name}</span>
+                        <div className="min-w-0 text-sm font-medium">
+                          <span className="block wrap-anywhere">{file.name}</span>
                           {item.manifest.schema_version === 3 &&
                             item.manifest.profiles[file.id] && (
                               <ProfileFacts profile={item.manifest.profiles[file.id]} />
                             )}
                         </div>
-                        <span className="shrink-0 text-xs uppercase text-muted-foreground">
+                        <span className="text-xs uppercase text-muted-foreground @max-[24rem]/files:col-start-2">
                           {[file.file_type, file.size === null ? null : formatBytes(file.size)]
                             .filter(Boolean)
                             .join(" · ")}
@@ -582,6 +588,7 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                     size="sm"
                     onClick={() => void importSelected()}
                     disabled={
+                      item.data_unreadable ||
                       selected.length === 0 ||
                       collectionNameMissing ||
                       destination === PICK_COLLECTION

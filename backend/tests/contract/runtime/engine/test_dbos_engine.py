@@ -292,6 +292,23 @@ def later_fifo_dispatch(engine, fifo_dispatch):
 
 
 class TestSubmit:
+    @pytest.mark.parametrize("system_db", ["sqlite"], indirect=True)
+    def test_only_a_live_scheduled_alarm_holds_its_key(self, engine):
+        first = PassSubmission(
+            execution_id="calendar-a",
+            source=PLAIN,
+            priority=WorkPriority.INTERACTIVE,
+            delay_seconds=60,
+            routing=Deduplicated("calendar-at-noon"),
+        )
+        other = replace(first, execution_id="calendar-b")
+        assert engine.engine.submit(first) is SubmitOutcome.ACCEPTED
+
+        assert engine.engine.submit(other) is SubmitOutcome.DEDUPLICATED
+
+        engine.engine.cancel(first.execution_id)
+        assert engine.engine.submit(other) is SubmitOutcome.ACCEPTED
+
     @pytest.mark.postgres
     @pytest.mark.parametrize("system_db", ["postgres"], indirect=True)
     @pytest.mark.parametrize("fifo_dispatch", ["job", "pass"], indirect=True)
@@ -596,6 +613,42 @@ class TestSubmission:
             event.remove(Engine, "before_cursor_execute", capture)
 
         assert (outcome, statements) == (SubmitOutcome.ACCEPTED, ["INSERT"])
+
+
+class TestRecoveredSubmission:
+    """Work DBOS recovers at launch may submit before the lanes are registered.
+
+    ``DBOS.launch()`` resumes pending workflows on its own threads, and lane
+    queues can only be registered once it has returned. A recovered reconcile
+    pass that submitted in that window failed with ``KeyError: <LaneName…>``
+    on every restart with work pending (benchmark B).
+    """
+
+    def test_a_submission_during_launch_waits_for_its_lane(self, engine, monkeypatch):
+        job = _waiting_job("recovery/submitted-during-launch")
+        outcomes: list[object] = []
+        launch = DBOS.launch
+
+        def launch_then_recovered_submit(*args, **kwargs):
+            launch(*args, **kwargs)
+
+            def submit() -> None:
+                try:
+                    outcomes.append(engine.engine.submit(_submission(job)))
+                except Exception as exc:  # noqa: BLE001 - the regression
+                    outcomes.append(exc)
+
+            recovered = threading.Thread(target=submit)
+            recovered.start()
+            # The real recovery thread gets a head start before registration.
+            recovered.join(timeout=0.5)
+            launch_then_recovered_submit.thread = recovered  # type: ignore[attr-defined]
+
+        monkeypatch.setattr(DBOS, "launch", launch_then_recovered_submit)
+        engine.relaunch(app_version=VERSION, listen_lanes=[])
+        launch_then_recovered_submit.thread.join(timeout=10)  # type: ignore[attr-defined]
+
+        assert outcomes == [SubmitOutcome.ACCEPTED]
 
 
 class TestRecovery:

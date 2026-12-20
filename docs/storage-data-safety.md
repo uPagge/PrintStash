@@ -39,6 +39,28 @@ Manual Trash purges process a bounded batch and report completed, pending, and
 blocked cleanup for the selected resources. The hourly storage cleanup retries
 remaining authorized deletions even when Trash expiry is disabled.
 
+### Collections In Trash
+
+A deleted collection keeps its name and path until it is purged, so Trash lists
+it for the users who administer it: superusers, and members with the admin role
+on the collection or on a live parent. A deleted subfolder is listed under the
+deleted collection above it, not as a separate item. Restoring brings back the
+subfolders deleted in the same action and is refused while the parent folder is
+in Trash or a live folder beside it has the same name.
+
+Deleting a collection never leaves a live document inside it. A plain delete is
+refused while a live document is filed in the collection or under it. Deleting
+a folder with its contents moves its Models and documents to Trash, detached
+from the folder, so each one restores separately to the library root.
+
+A purge removes the collection and its deleted subfolders, deepest first. It
+clears the destination of finished or dismissed Pending Imports and moves
+deleted Models, multipart sets and documents filed in it to the library root.
+It is refused, before anything changes, while a live Model, multipart set or
+document, an active import, an External Library or a live subfolder still uses
+the collection. Expiry skips such a collection, logs the reason and keeps it in
+Trash. A cleanup plan only includes a collection after all of its subfolders.
+
 Deleting a Multipart Model or removing/replacing its uploaded cover retires the
 cover reference. On Guarded storage, PrintStash first checks the committed
 ownership record, size and content hash. For local storage (including FUSE),
@@ -47,6 +69,15 @@ quarantine, verifies its identity and hash again, then removes that exact object
 This also reclaims owned model files and thumbnails after a confirmed purge.
 Changed bytes are retained; I/O failures remain retryable. Remote adapters that
 cannot perform safe conditional reclamation retain the bytes as blocked cleanup.
+
+Browser captures follow the same rule. Deleting, cancelling or expiring a
+Pending Import, and finishing its import, retires the files the extension
+uploaded. Where storage keeps file identity, the cleanup removes the exact
+objects recorded at upload. Where it cannot (FUSE, virtiofs, NFS or SMB), each
+file is removed only while its size and the SHA-256 checked at upload still
+match, through the same quarantine. A remote adapter without that quarantine
+retains the uploaded files as blocked cleanup. A refused cleanup keeps the
+Pending Import, returns `staging_cleanup_failed`, and logs its reason.
 
 Older guarded intents blocked solely because physical deletion was unsupported
 are retried on the next cleanup or storage verification with the same recorded

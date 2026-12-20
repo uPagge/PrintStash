@@ -29,7 +29,17 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import ColumnElement, Integer, and_, case, func, literal, or_
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    and_,
+    case,
+    false,
+    func,
+    literal,
+    or_,
+    true,
+)
 from sqlmodel import col
 
 from app.db.models import SENTINEL_FILE_HASH, DerivativeKind, File, FileType, JobKind
@@ -48,15 +58,20 @@ STEP_GEOMETRY_RECIPE = 14
 # the STEP-specific producer, even after a shared recipe bump.
 STEP_THUMBNAIL_RECIPE = 26
 STEP_VIEWER_STL_RECIPE = 5
-GCODE_METADATA_RECIPE = 11
+GCODE_METADATA_RECIPE = 13
 GCODE_THUMBNAIL_RECIPE = 8
 TOOLPATH_RECIPE = 1
 VIEWER_STL_RECIPE = 3
+# The browser viewer's compact mesh (backend/rust/src/viewer_mesh.rs FORMAT 1).
+VIEWER_MESH_RECIPE = 1
 PLATES_RECIPE = 1
-PROJECT_PROFILE_RECIPE = 1
+# Adds the slicer that saved the project.
+PROJECT_PROFILE_RECIPE = 3
 PREVIEWS_RECIPE = 3
 # Includes orbit and full-size cover views.
 PREVIEWS_RECIPE = 10
+CANONICAL_3MF_RECIPE = 1
+PROJECT_CONVERSION_RECIPE = 2
 VIEWER_TYPES = (
     FileType.THREE_MF,
     FileType.OBJ,
@@ -80,6 +95,8 @@ MESH_TYPES = (
     FileType.STEP,
 )
 BINARY_GCODE_SUFFIXES = (".bgcode", ".bgc")
+# Sources the canonical 3MF writer reads (``media.canonical_3mf``).
+CANONICAL_3MF_TYPES = (FileType.STL, FileType.THREE_MF)
 
 
 @dataclass(frozen=True)
@@ -89,6 +106,11 @@ class DerivativeGroup:
     ``applies`` is the SQL predicate over ``files`` selecting the Artifacts
     this group derives for; ``applies_to`` is the same rule for one row.
     Both are stated per group, so a group is never assumed by elimination.
+
+    ``demand`` names the ``files`` timestamp an on-demand group derives for
+    (``on_demand.request`` sets it): only requested Artifacts are owed, and a
+    request is what makes the work interactive. Groups without one derive for
+    every applicable Artifact.
     """
 
     definition: JobKind
@@ -99,6 +121,7 @@ class DerivativeGroup:
     format_recipes: dict[FileType, dict[DerivativeKind, int]] = field(
         default_factory=dict
     )
+    demand: str | None = None
 
     def __post_init__(self) -> None:
         for overrides in self.format_recipes.values():
@@ -136,6 +159,13 @@ class DerivativeGroup:
 
 def _real() -> Any:
     return col(File.sha256) != SENTINEL_FILE_HASH
+
+
+def _viewer_mesh_encoder() -> bool:
+    """Whether this server's native module can encode viewer meshes."""
+    from app.modules.media.viewer_mesh import available
+
+    return available()
 
 
 def _is_binary_gcode(file: File) -> bool:
@@ -224,6 +254,57 @@ GROUPS: tuple[DerivativeGroup, ...] = (
             and file.file_type in VIEWER_TYPES
             and file.viewer_requested_at is not None
         ),
+        demand="viewer_requested_at",
+    ),
+    DerivativeGroup(
+        # Every mesh, ahead of the first view: opening a Model downloads this
+        # instead of the source STL or a converted one. A server built without
+        # the native encoder owes none, and its viewer keeps reading the STL.
+        definition=JobKind.DERIVATIVES_VIEWER_MESH,
+        recipes={DerivativeKind.VIEWER_MESH: VIEWER_MESH_RECIPE},
+        label="Compact 3D viewer meshes",
+        applies=lambda: and_(
+            _real(),
+            col(File.file_type).in_(MESH_TYPES),
+            true() if _viewer_mesh_encoder() else false(),
+        ),
+        applies_to=lambda file: (
+            file.sha256 != SENTINEL_FILE_HASH
+            and file.file_type in MESH_TYPES
+            and _viewer_mesh_encoder()
+        ),
+    ),
+    DerivativeGroup(
+        definition=JobKind.DERIVATIVES_CANONICAL_3MF,
+        recipes={DerivativeKind.CANONICAL_3MF: CANONICAL_3MF_RECIPE},
+        label="Compact 3MF downloads",
+        applies=lambda: and_(
+            _real(),
+            col(File.file_type).in_(CANONICAL_3MF_TYPES),
+            col(File.canonical_3mf_requested_at).is_not(None),
+        ),
+        applies_to=lambda file: (
+            file.sha256 != SENTINEL_FILE_HASH
+            and file.file_type in CANONICAL_3MF_TYPES
+            and file.canonical_3mf_requested_at is not None
+        ),
+        demand="canonical_3mf_requested_at",
+    ),
+    DerivativeGroup(
+        definition=JobKind.DERIVATIVES_PROJECT_CONVERSION,
+        recipes={DerivativeKind.PROJECT_CONVERSION: PROJECT_CONVERSION_RECIPE},
+        label="Slicer project conversions",
+        applies=lambda: and_(
+            _real(),
+            col(File.file_type) == FileType.THREE_MF,
+            col(File.project_conversion_requested_at).is_not(None),
+        ),
+        applies_to=lambda file: (
+            file.sha256 != SENTINEL_FILE_HASH
+            and file.file_type == FileType.THREE_MF
+            and file.project_conversion_requested_at is not None
+        ),
+        demand="project_conversion_requested_at",
     ),
     DerivativeGroup(
         definition=JobKind.DERIVATIVES_PLATES,

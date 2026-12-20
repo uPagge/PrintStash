@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Iterator
 
 import pytest
@@ -58,6 +59,9 @@ from app.db.session import (  # noqa: E402
 from app.modules.printing.printer_hub import PrinterHub  # noqa: E402
 from tests import _column_lengths, containers  # noqa: E402
 from tests._statements import StatementLog  # noqa: E402
+from tests.fixtures.native_extension import (  # noqa: E402
+    native_extension_dir as native_extension_dir,
+)
 
 _TIER_MARKERS = {"contract": "contract", "e2e": "e2e"}
 _RESOURCE_DIRS = {"postgres": "postgres"}
@@ -340,42 +344,6 @@ def _reset_test_storage() -> None:
                 child.unlink(missing_ok=True)
 
 
-def _reset_every_rate_limiter() -> None:
-    """Clear every route's rate-limit window.
-
-    A limiter built by ``rate_limit()`` is a module-level singleton holding one
-    process-wide window, so a test that exhausts one leaves the next test to get
-    a 429 out of nowhere — and only when the two land on the same xdist worker in
-    the same order, which is the worst kind of flake to chase. The limiters are
-    discovered by walking the app's own route tree rather than listed here,
-    because a hand-maintained list silently misses the next route that adds one
-    (which is exactly how the browser-pairing claim limiter came to leak).
-    """
-    from app.main import app as _app
-
-    for limiter in _rate_limiters_in(_app):
-        limiter.reset()
-
-
-def _rate_limiters_in(target: object) -> Iterator[object]:
-    """Every rate limiter reachable from an app or router, mounts included."""
-    for route in getattr(target, "routes", ()):
-        dependant = getattr(route, "dependant", None)
-        if dependant is not None:
-            for dep in [dependant, *dependant.dependencies]:
-                limiter = getattr(dep.call, "limiter", None)
-                if limiter is not None:
-                    yield limiter
-        # A router included with `include_router` shows up as an opaque
-        # `_IncludedRouter` holding the real router; a mount holds a sub-app.
-        for nested in (
-            getattr(route, "original_router", None),
-            getattr(route, "app", None),
-        ):
-            if nested is not None and nested is not target:
-                yield from _rate_limiters_in(nested)
-
-
 @pytest.fixture(autouse=True)
 def _patch_engine(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
@@ -481,8 +449,6 @@ def _patch_engine(
 
     maintenance.reset_for_tests()
 
-    _reset_every_rate_limiter()
-
 
 @pytest.fixture(scope="session")
 def work_catalog():
@@ -560,6 +526,40 @@ def local_storage(tmp_path: Path) -> Iterator[Path]:
 
     yield use_local_storage(tmp_path)
     clear_local_storage()
+
+
+@pytest.fixture(params=["unknown", "network"])
+def storage_without_file_identity(
+    request: pytest.FixtureRequest,
+    local_storage: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Bind local storage the way a volume without stable file identity probes.
+
+    FUSE volumes (Unraid user shares, mergerfs, Docker Desktop's virtiofs)
+    probe as `unknown`, NFS and SMB as `network`. On both the adapter reports
+    `ObjectIdentity.NONE`, so a creation receipt never matches again and only
+    the stored bytes can prove what PrintStash wrote. Real files and SQLite
+    stay underneath; only the mount classification is substituted.
+    """
+    from app.modules.storage.storage_backend import probes
+    from app.modules.storage.storage_backend.contracts import ObjectIdentity
+    from app.modules.storage.storage_backend.local import LocalStorageBackend
+    from app.modules.storage.storage_backend.runtime import (
+        bind_backend,
+        get_bound_backend,
+    )
+
+    previous = get_bound_backend()
+    monkeypatch.setattr(probes, "detect_fs_kind", lambda _root: request.param)
+    backend = LocalStorageBackend()
+    backend.ensure_setup()
+    assert backend.capabilities.object_identity is ObjectIdentity.NONE
+    bind_backend(backend)
+    try:
+        yield backend
+    finally:
+        bind_backend(previous)
 
 
 @pytest.fixture
@@ -718,6 +718,68 @@ def sql_statements() -> StatementLog:
     the largest bound-parameter count must not grow with the data.
     """
     return StatementLog()
+
+
+@pytest.fixture
+def native_3mf(
+    native_extension_dir: Path, monkeypatch, without_native_viewer_mesh: None
+) -> Iterator[ModuleType]:
+    """The native 3MF entry points, for this test and the workers it starts.
+
+    Keep the viewer encoder disabled here. Draining 3MF work probes it and
+    would cache the temporary module beyond this fixture's lifetime.
+
+    Both the canonical 3MF writer and the slicer project converter load from
+    the module built here. Only these tests see it: it leaves ``sys.modules``,
+    ``sys.path`` and the workers' ``PYTHONPATH`` with the test, so every other
+    test keeps running without it, as the PR lanes' environment does.
+    """
+    import importlib
+
+    from app.modules.media import canonical_3mf, project_conversion
+    from tests.fixtures.native_extension import importable
+
+    with importable(monkeypatch, native_extension_dir):
+        module = importlib.import_module("printstash_native")
+        for entry in (canonical_3mf.WRITER, project_conversion.CONVERTER):
+            monkeypatch.setattr(entry, "_module", module)
+        yield module
+
+
+@pytest.fixture
+def native_viewer_mesh(native_extension_dir: Path, monkeypatch) -> Iterator[ModuleType]:
+    """The native viewer mesh encoder, for this test and the workers it starts.
+
+    Like ``native_3mf``, only this test sees the module; every other test runs
+    without it, as the PR lanes' environment does, so the viewer mesh group
+    applies to no Artifact there.
+    """
+    import importlib
+
+    from app.modules.media import viewer_mesh
+    from tests.fixtures.native_extension import importable
+
+    with importable(monkeypatch, native_extension_dir):
+        module = importlib.import_module("printstash_native")
+        monkeypatch.setattr(viewer_mesh.ENCODER, "_module", module)
+        yield module
+
+
+@pytest.fixture
+def without_native_viewer_mesh(monkeypatch) -> None:
+    """This test's process runs without the native viewer mesh encoder."""
+    from app.modules.media import viewer_mesh
+
+    monkeypatch.setattr(viewer_mesh.ENCODER, "_module", None)
+
+
+@pytest.fixture
+def without_native_3mf(monkeypatch) -> None:
+    """This test's process runs without a compatible native module."""
+    from app.modules.media import canonical_3mf, project_conversion
+
+    for entry in (canonical_3mf.WRITER, project_conversion.CONVERTER):
+        monkeypatch.setattr(entry, "_module", None)
 
 
 @pytest.fixture(scope="session")

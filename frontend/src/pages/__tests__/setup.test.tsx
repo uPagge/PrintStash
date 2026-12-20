@@ -25,27 +25,29 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "@/lib/i18n";
 import { usePathname } from "@/lib/navigation";
 import { createTask, listTasks } from "@/lib/task-center";
-import SetupPage, { type SetupPageDeps } from "@/pages/setup";
+import SetupPage from "@/pages/setup";
+import type { SetupEntryApi } from "@/features/setup/entry";
+import { AuthContext, type AuthState } from "@/lib/auth-context";
+import { adminSession } from "@/test-support/render";
 import type { SetupResponse, SetupStatus, StorageProvider } from "@/types";
 
-// The wizard takes its endpoints and login store as an injected `deps` bag, and
-// navigates through the real router, so this test needs no module replacement.
-function stubDeps(): SetupPageDeps {
+// The wizard uses injected endpoints and navigates through the real router.
+function stubDeps(): SetupEntryApi {
   return {
     beginSetup: vi
-      .fn<SetupPageDeps["beginSetup"]>()
+      .fn<SetupEntryApi["beginSetup"]>()
       .mockResolvedValue({ csrf: "automatic-csrf", expires_in: 3600 }),
     checkSetupStorage: vi
-      .fn<SetupPageDeps["checkSetupStorage"]>()
+      .fn<SetupEntryApi["checkSetupStorage"]>()
       .mockResolvedValue({ ready: true, storage_provider: "local", checks: [] }),
-    getSetupStatus: vi.fn<SetupPageDeps["getSetupStatus"]>(),
-    getStorageProviders: vi.fn<SetupPageDeps["getStorageProviders"]>(),
-    completeSetup: vi.fn<SetupPageDeps["completeSetup"]>(),
-    storeLogin: vi.fn<SetupPageDeps["storeLogin"]>(),
+    getSetupStatus: vi.fn<SetupEntryApi["getSetupStatus"]>(),
+    getStorageProviders: vi.fn<SetupEntryApi["getStorageProviders"]>(),
+    completeSetup: vi.fn<SetupEntryApi["completeSetup"]>(),
   };
 }
 
 let deps = stubDeps();
+const establishVerifiedSession = vi.fn<AuthState["establishVerifiedSession"]>();
 
 const status: SetupStatus = {
   configured: false,
@@ -63,6 +65,7 @@ const status: SetupStatus = {
   current_backup_s3_bucket: "",
   current_backup_s3_endpoint_url: "",
   current_backup_s3_region: "auto",
+  telemetry_sampling: { enabled: false, interval: "30s", available: true },
   configured_at: null,
 };
 
@@ -211,7 +214,9 @@ function renderSetup() {
     <QueryClientProvider client={queryClient}>
       <TestRouter initialEntries={["/setup"]}>
         <I18nProvider>
-          <SetupPage deps={deps} />
+          <AuthContext.Provider value={adminSession({ user: null, establishVerifiedSession })}>
+            <SetupPage deps={deps} />
+          </AuthContext.Provider>
         </I18nProvider>
         <CurrentPath />
       </TestRouter>
@@ -230,17 +235,34 @@ async function reachStorage() {
   return user;
 }
 
-async function continueToReview(user: ReturnType<typeof userEvent.setup>) {
+async function continueToTelemetry(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "Continue" }));
   await screen.findByRole("heading", { name: "Customize previews" });
   await user.click(screen.getByRole("button", { name: "Continue" }));
+  await screen.findByRole("heading", { name: "Record printer telemetry" });
+}
+
+async function continueToReview(user: ReturnType<typeof userEvent.setup>) {
+  await continueToTelemetry(user);
+  await user.click(screen.getByRole("button", { name: "Continue" }));
   await screen.findByRole("heading", { name: "Review before creating your account" });
+}
+
+function telemetryReview(heading: HTMLElement): HTMLElement {
+  const section = heading.closest("section");
+  if (!section) throw new Error("the Telemetry review heading is outside a section");
+  return section;
+}
+
+function submittedBody() {
+  return vi.mocked(deps.completeSetup).mock.calls[0]?.[0];
 }
 
 beforeEach(() => {
   queryClient.clear();
   localStorage.setItem("printstash.locale", "en");
   deps = stubDeps();
+  establishVerifiedSession.mockClear();
   vi.mocked(deps.getSetupStatus).mockResolvedValue(status);
   vi.mocked(deps.getStorageProviders).mockResolvedValue(providers);
   vi.mocked(deps.completeSetup).mockResolvedValue(setupResponse);
@@ -255,7 +277,7 @@ describe("SetupPage", () => {
       screen.getByRole("heading", { name: "Create your administrator account", level: 1 }),
     ).toBeVisible();
     const progress = screen.getByRole("list", { name: "Setup progress" });
-    expect(within(progress).getAllByRole("listitem")).toHaveLength(4);
+    expect(within(progress).getAllByRole("listitem")).toHaveLength(5);
     expect(progress.querySelector('[aria-current="step"]')).toHaveTextContent("Account");
     const fields = screen.getAllByRole("textbox").map((field) => field.getAttribute("id"));
     expect(fields.indexOf("setup-username")).toBeLessThan(fields.indexOf("setup-email"));
@@ -407,6 +429,7 @@ describe("SetupPage", () => {
     expect(within(views).getByRole("option", { name: "4 angled views" })).toBeInTheDocument();
     await user.selectOptions(views, "oblique-poles");
     await user.click(screen.getByRole("button", { name: "Continue" }));
+    await user.click(screen.getByRole("button", { name: "Continue" }));
     const review = within(
       screen.getByRole("group", { name: "Review before creating your account" }),
     );
@@ -417,15 +440,90 @@ describe("SetupPage", () => {
     expect(screen.getByRole("switch", { name: "Floor grid" })).not.toBeChecked();
     expect(screen.getByRole("combobox", { name: "Preview views" })).toHaveValue("oblique-poles");
   });
+  it("offers telemetry as the fourth step, before review", async () => {
+    const user = await reachStorage();
+    await continueToTelemetry(user);
+
+    const progress = screen.getByRole("list", { name: "Setup progress" });
+    expect(
+      within(progress)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Account", "Storage", "Appearance", "4Telemetry", "5Review"]);
+    expect(progress.querySelector('[aria-current="step"]')).toHaveTextContent("Telemetry");
+    expect(screen.getByRole("switch", { name: "Record printer telemetry" })).not.toBeChecked();
+    expect(screen.getByRole("radio", { name: /^30 seconds/ })).toBeChecked();
+    expect(screen.queryByText(/no analytics store/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByRole("heading", { name: "Customize previews" })).toBeVisible();
+  });
+  it("starts from the deployment's sampling choice", async () => {
+    vi.mocked(deps.getSetupStatus).mockResolvedValue({
+      ...status,
+      telemetry_sampling: { enabled: true, interval: "5s", available: true },
+    });
+    const user = await reachStorage();
+    await continueToTelemetry(user);
+
+    expect(screen.getByRole("switch", { name: "Record printer telemetry" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /^5 seconds/ })).toBeChecked();
+  });
+  it("explains a choice this deployment cannot sample yet", async () => {
+    vi.mocked(deps.getSetupStatus).mockResolvedValue({
+      ...status,
+      telemetry_sampling: { enabled: false, interval: "30s", available: false },
+    });
+    const user = await reachStorage();
+    await continueToTelemetry(user);
+
+    expect(screen.getByText(/no analytics store/)).toBeVisible();
+    expect(screen.getByRole("switch", { name: "Record printer telemetry" })).toBeEnabled();
+  });
+  it("sends the chosen sampling with the new account", async () => {
+    const user = await reachStorage();
+    await continueToTelemetry(user);
+    await user.click(screen.getByRole("switch", { name: "Record printer telemetry" }));
+    await user.click(screen.getByRole("radio", { name: /^60 seconds/ }));
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+
+    const telemetry = within(
+      telemetryReview(await screen.findByRole("heading", { name: "Telemetry" })),
+    );
+    expect(telemetry.getByText("On")).toBeVisible();
+    expect(telemetry.getByText("60 seconds")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Edit telemetry" }));
+    expect(screen.getByRole("switch", { name: "Record printer telemetry" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /^60 seconds/ })).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await user.click(await screen.findByRole("button", { name: "Create account" }));
+
+    await waitFor(() => expect(currentPath()).toBe("/getting-started"));
+    expect(submittedBody()?.telemetry_sampling).toEqual({ enabled: true, interval: "60s" });
+  });
+  it("leaves sampling to the deployment when the step is untouched", async () => {
+    const user = await reachStorage();
+    await continueToReview(user);
+    const telemetry = within(telemetryReview(screen.getByRole("heading", { name: "Telemetry" })));
+    expect(telemetry.getByText("Off")).toBeVisible();
+    expect(telemetry.queryByText("Sample every")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Create account" }));
+
+    await waitFor(() => expect(currentPath()).toBe("/getting-started"));
+    expect(submittedBody()).not.toHaveProperty("telemetry_sampling", expect.anything());
+  });
   it("opens Getting started for the authenticated administrator", async () => {
     const user = await reachStorage();
     await continueToReview(user);
     await user.click(screen.getByRole("button", { name: "Create account" }));
     await waitFor(() => expect(currentPath()).toBe("/getting-started"));
-    expect(deps.storeLogin).toHaveBeenCalledWith(
-      "token",
-      expect.objectContaining({ username: "admin" }),
-    );
+    expect(establishVerifiedSession).toHaveBeenCalledWith({
+      id: setupResponse.user_id,
+      username: "admin",
+      email: null,
+      is_superuser: true,
+    });
   });
   it("removes tasks from an earlier installation after account creation", async () => {
     createTask({ title: "reconcile", jobId: "old-install-job", status: "running" });
@@ -698,7 +796,7 @@ describe("Storage form recovery", () => {
   });
 
   it("invalidates a check when its storage values have changed", async () => {
-    let completeCheck!: (value: Awaited<ReturnType<SetupPageDeps["checkSetupStorage"]>>) => void;
+    let completeCheck!: (value: Awaited<ReturnType<SetupEntryApi["checkSetupStorage"]>>) => void;
     vi.mocked(deps.checkSetupStorage).mockReturnValueOnce(
       new Promise((resolve) => {
         completeCheck = resolve;
@@ -750,7 +848,7 @@ describe("Storage form recovery", () => {
 
 describe("setup entry lifetime", () => {
   it("stops setup bootstrap after its session stage is disposed", async () => {
-    const session = Promise.withResolvers<Awaited<ReturnType<SetupPageDeps["beginSetup"]>>>();
+    const session = Promise.withResolvers<Awaited<ReturnType<SetupEntryApi["beginSetup"]>>>();
     vi.mocked(deps.beginSetup).mockReturnValueOnce(session.promise);
     const view = renderSetup();
     await waitFor(() => expect(deps.beginSetup).toHaveBeenCalledTimes(1));
@@ -763,7 +861,7 @@ describe("setup entry lifetime", () => {
 
   it("stops a disposed storage check before sending its payload", async () => {
     const user = await reachStorage();
-    const session = Promise.withResolvers<Awaited<ReturnType<SetupPageDeps["beginSetup"]>>>();
+    const session = Promise.withResolvers<Awaited<ReturnType<SetupEntryApi["beginSetup"]>>>();
     vi.mocked(deps.beginSetup).mockReturnValueOnce(session.promise);
     await user.click(screen.getByRole("button", { name: "Continue" }));
 
@@ -776,7 +874,7 @@ describe("setup entry lifetime", () => {
   it("stops a disposed setup command before account creation", async () => {
     const user = await reachStorage();
     await continueToReview(user);
-    const session = Promise.withResolvers<Awaited<ReturnType<SetupPageDeps["beginSetup"]>>>();
+    const session = Promise.withResolvers<Awaited<ReturnType<SetupEntryApi["beginSetup"]>>>();
     vi.mocked(deps.beginSetup).mockReturnValueOnce(session.promise);
     await user.click(screen.getByRole("button", { name: "Create account" }));
 
@@ -797,7 +895,7 @@ describe("setup entry lifetime", () => {
     cleanup();
     await act(async () => completed.resolve(setupResponse));
 
-    expect(deps.storeLogin).not.toHaveBeenCalled();
+    expect(establishVerifiedSession).not.toHaveBeenCalled();
     expect(listTasks().map((item) => item.id)).toContain(task);
   });
 
@@ -828,7 +926,7 @@ describe("setup entry lifetime", () => {
     await act(async () => recovered.resolve({ configured: true, user_count: 1 }));
 
     expect(listTasks().map((item) => item.id)).toContain(task);
-    expect(deps.storeLogin).not.toHaveBeenCalled();
+    expect(establishVerifiedSession).not.toHaveBeenCalled();
   });
 
   it("holds setup fields until bootstrap preparation succeeds", async () => {
