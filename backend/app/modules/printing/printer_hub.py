@@ -1140,9 +1140,16 @@ class PrinterHub:
             )
         if observed is not None:
             reconcile = partial(reconcile, observed=observed)
-        reconciled = await reconcile(
-            printer_id, ms_state, filename, progress, sync_print_stats
-        )
+        reconciled = None
+        # An unrelated frame can reuse an idle snapshot that predates the job.
+        # Require a fresh idle report before closing an active attempt.
+        if (
+            ms_state not in _NO_ACTIVE_JOB_STATES
+            or _derive_printer_status(changes)[0] == ms_state
+        ):
+            reconciled = await reconcile(
+                printer_id, ms_state, filename, progress, sync_print_stats
+            )
         if (
             window is not None
             and window.pending_start is None

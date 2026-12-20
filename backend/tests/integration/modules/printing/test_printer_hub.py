@@ -740,6 +740,37 @@ class TestPrinterHubSyncActiveJob:
         db_session.refresh(job)
         assert job.state == PrintJobState.FAILED
 
+    @pytest.mark.parametrize(
+        ("frame", "expected_state"),
+        [
+            (
+                {"material_slots": [{"slot_key": "manual", "spool_id": 19}]},
+                PrintJobState.PRINTING,
+            ),
+            ({"heater_bed": {"temperature": 60}}, PrintJobState.PRINTING),
+            ({"print_stats": {"state": "standby"}}, PrintJobState.FAILED),
+        ],
+        ids=["spool-update", "telemetry-update", "fresh-standby"],
+    )
+    def test_idle_snapshot_closes_a_print_only_on_fresh_idle_status(
+        self, hub, db_session, frame, expected_state
+    ):
+        pid, job = self._setup_job(db_session)
+        job.state = PrintJobState.PRINTING
+        db_session.add(job)
+        db_session.commit()
+        hub.snapshots[pid] = {"print_stats": {"state": "standby"}}
+
+        asyncio.run(hub._handle_status(pid, frame, provider=PrinterProvider.MOONRAKER))
+
+        db_session.refresh(job)
+        assert job.state is expected_state
+        if expected_state is PrintJobState.PRINTING:
+            assert job.finished_at is None
+            assert job.error is None
+        else:
+            assert job.error == "provider_job_disappeared"
+
     def test_idle_preserves_a_started_job(self, hub, db_session):
         pid, job = self._setup_job(db_session)
 
