@@ -1,5 +1,6 @@
 "use client";
 
+import { rememberCollectionId } from "@/features/workshop-home/entry";
 import { LibraryStatusFilters } from "@/components/library-status-filters";
 import { CollectionHeaderTags } from "@/components/collection-header-tags";
 import "./library-header.css";
@@ -8,7 +9,11 @@ import { LibraryFilterControl } from "@/components/library-filter-control";
 import { LibraryFindBar } from "@/components/library-find-bar";
 import { LibraryCollectionsRegion } from "@/components/library-collections-region";
 import { ModelGalleryDrag } from "@/components/model-gallery-drag";
-import { NewCollectionCard, type CollectionCreateOutcome } from "@/components/new-collection-card";
+import {
+  NewCollectionCard,
+  NewCollectionPlaceholder,
+  type CollectionCreateOutcome,
+} from "@/components/new-collection-card";
 
 import { arrivingKeys, entryKeys } from "@/lib/library-arrivals";
 import { FOLDER_ENTRANCE_MS } from "@/lib/folder-transition";
@@ -52,11 +57,19 @@ import { getSessionVersion, requireSessionVersion } from "@/lib/session-transpor
 import {
   libraryBrowseOptions,
   libraryBrowseKeys,
+  libraryPageSize,
+  uniqueEntries,
   useLibraryBrowse,
 } from "@/features/library/browse";
 import { useLibraryThumbnails } from "@/features/library/thumbnails";
 import { modelSelection } from "@/components/library-collection-selection";
-import { useLibraryAuthority } from "@/features/library/authority";
+import {
+  QUIET_CADENCE,
+  afterSettle,
+  scrollQuietWait,
+  settleDelay,
+  useLibraryAuthority,
+} from "@/features/library/authority";
 import { listLibraryPage } from "@/lib/api/library-browse";
 import type { LibraryBrowseParams } from "@/types/library-browse";
 
@@ -87,6 +100,7 @@ import { filterValueText } from "@/lib/filter-labels";
 
 import { useUiLocale } from "@/lib/i18n";
 import { useIntentPrefetch } from "@/lib/use-intent-prefetch";
+import { useMediaQuery } from "@/lib/use-media-query";
 import { useLibraryStartup } from "@/lib/library-startup-context";
 import { useNavigationShell } from "@/lib/navigation-shell";
 
@@ -178,9 +192,9 @@ import {
   ScanSearch,
   FolderTree,
   FolderPlus,
-  Boxes,
   Upload,
 } from "lucide-react";
+import { MultipartSet } from "@/components/ui/multipart-set";
 import {
   listCollectionChildren,
   searchCollections,
@@ -209,7 +223,12 @@ import { toast } from "@/lib/toast";
 import { useRequireAuth } from "@/lib/use-require-auth";
 import { useAuth } from "@/lib/auth-context";
 import { Link } from "@/lib/link";
-import { rememberLastCollection, readLastView, rememberLastView } from "@/lib/last-collection";
+import {
+  discardRejectedVaultCollection,
+  readVaultView,
+  rememberVaultCollection,
+  rememberVaultView,
+} from "@/lib/last-collection";
 import {
   LibraryCardFill,
   LibraryCardDetailsPlaceholder,
@@ -221,6 +240,11 @@ import { cn } from "@/lib/utils";
 
 const loadUploadModal = () =>
   import("@/components/upload-modal").then((module) => ({ default: module.UploadModal }));
+// An idle Library should not compete with its own thumbnails for the
+// Upload bundle. A real open owns error recovery through lazyImport.
+function warmUploadModal() {
+  void loadUploadModal().catch(() => undefined);
+}
 const loadModelTagsDialog = () =>
   import("@/components/model-tags-dialog").then((module) => ({ default: module.ModelTagsDialog }));
 const loadNewMultipartModelModal = () =>
@@ -320,12 +344,14 @@ function CollectionStrip({
   total,
   overview,
   hasCreateCard = false,
+  restoreIndex = -1,
   resetKey,
   children,
 }: {
   total: number;
   overview: boolean;
   hasCreateCard?: boolean;
+  restoreIndex?: number;
   resetKey: string;
   children: (
     singleRow: boolean,
@@ -341,16 +367,21 @@ function CollectionStrip({
       previous.columns === columns && previous.width === width ? previous : { columns, width },
     );
   }, []);
-  const expanded = expandedFor === resetKey;
+  // LibraryItems starts with one column until its first measurement. Let the
+  // reader see the target even if the last known row width was wider.
+  const expanded = expandedFor === resetKey || (restoreIndex > 0 && rowWidth === 0);
   // How many collections the resting row leaves out, so "N more" fades in or
   // out together with the pane motion rather than after it.
   const visibleInRow = hasCreateCard ? Math.max(1, rowSize - 1) : rowSize;
+  // Back can target a collection outside the resting row. Mount its card
+  // before the reader tries to restore the saved scroll offset.
+  if (!overview && !expanded && restoreIndex >= visibleInRow) setExpandedFor(resetKey);
   const hidden = Math.max(0, total - visibleInRow);
   return (
     <>
       {!overview && (
         <div
-          className="mb-2.5 flex min-h-6 items-center justify-between gap-3"
+          className={`mb-2.5 flex min-h-6 items-center justify-between gap-3 ${total === 1 ? "max-sm:sr-only" : ""}`}
           style={rowWidth > 0 ? { maxWidth: rowWidth } : undefined}
         >
           <h2 className="text-xs font-medium text-foreground">
@@ -366,7 +397,7 @@ function CollectionStrip({
             aria-hidden={!expanded && hidden === 0 ? true : undefined}
             tabIndex={!expanded && hidden === 0 ? -1 : undefined}
             onClick={() => setExpandedFor(expanded ? null : resetKey)}
-            className={`h-6 transition-opacity duration-press ease-out ${!expanded && hidden === 0 ? "pointer-events-none opacity-0" : "opacity-100"}`}
+            className={`h-6 transition-opacity duration-press ease-out max-sm:h-11 pointer-coarse:h-11 ${!expanded && hidden === 0 ? "pointer-events-none opacity-0" : "opacity-100"}`}
           >
             {expanded
               ? uiText("Show fewer")
@@ -378,7 +409,7 @@ function CollectionStrip({
       {children(
         !overview && !expanded && (!hasCreateCard || rowSize > 1),
         updateRowFit,
-        overview || expanded ? total : visibleInRow,
+        overview || expanded ? total : Math.min(total, visibleInRow),
       )}
     </>
   );
@@ -409,6 +440,11 @@ export interface BrowserInitialData {
 
 const INSPECTOR_WIDTH_KEY = "ps-library-inspector-width";
 
+/** One line of a batch's skipped list: the folder, then why the server refused it. */
+function folderFailure(collection: CollectionNodeRead, reason: string): string {
+  return uiText("Folder {value1}: {value2}", { value1: collection.display_path, value2: reason });
+}
+
 function storedInspectorWidth() {
   try {
     const width = Number(localStorage.getItem(INSPECTOR_WIDTH_KEY));
@@ -435,7 +471,8 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   const { savedViewsHost, setSavedViewsAvailable } = useNavigationShell();
   const searchParams = useSearchParams();
   const auth = useRequireAuth();
-  const { user, refresh: refreshAuth } = useAuth();
+  const { user, verified, refresh: refreshAuth } = useAuth();
+  const vaultUserId = verified === true ? (user?.id ?? null) : null;
   useLayoutEffect(() => {
     if (!savedViewsHost || !auth.isAuthenticated) return;
     setSavedViewsAvailable(true);
@@ -536,9 +573,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
     view: readVaultPreference(LIBRARY_VIEW_KEY),
     sort: readVaultPreference("ps-vault-sort"),
   }));
-  const [initialLibrarySection] = useState<"models" | "docs">(() =>
-    readLastView() === "docs" ? "docs" : "models",
-  );
+  const [initialLibrarySection] = useState(() => readVaultView(vaultUserId));
   const libraryLocation = useMemo(() => {
     const params = new URLSearchParams(filterQuery);
     if (params.get("favorites") === "true") params.set("v", "models");
@@ -561,6 +596,17 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   const selectedLookup = useCollectionDestination(selectedCollection, selectedCollectionId);
   const destinationSettled = !selectedLookup.isFetching && !selectedLookup.error;
   const destinationCollection = destinationSettled ? selectedLookup.data?.collection : undefined;
+  const lookupStatus = selectedLookup.error ? parseApiError(selectedLookup.error).status : null;
+  useEffect(() => {
+    if (vaultUserId === null) return;
+    if (selectedCollection === null) rememberVaultCollection(vaultUserId, null);
+    else if (destinationCollection) {
+      rememberVaultCollection(vaultUserId, destinationCollection.path);
+      rememberCollectionId(vaultUserId, destinationCollection.id);
+    } else if (lookupStatus === 403 || lookupStatus === 404) {
+      discardRejectedVaultCollection(vaultUserId, selectedCollection);
+    }
+  }, [destinationCollection, lookupStatus, selectedCollection, vaultUserId]);
   const selectedTags = currentFilters.tag;
   const selectedPrinterId = currentFilters.printer_id;
   const selectedPrinterPresence = currentFilters.printer_presence;
@@ -704,23 +750,10 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   }, [createCollectionRequested, searchParams, router]);
   const { open: filterDrawerOpen, closeDrawer } = useMobileFilterDrawer();
 
-  // Collection selection lives in the URL (`?c=<path>`) so it resets when the
-  // user navigates away (e.g. to Settings) and clicks "Vault" again — that link
-  // points at "/" with no param. Deriving it straight from the param (instead of
-  // mirroring into state) means a folder switch just re-keys the model query;
-  // `keepPreviousData` holds the old cards on screen until the new page lands, so
-  // there's no manual clearing or loading flash.
+  // The Library shell restores this tab together with its verified collection.
   useEffect(() => {
-    // Remember the folder we're in so the logo / post-delete nav can return
-    // here instead of resetting to the root once the `?c=` param is dropped.
-    rememberLastCollection(selectedCollection);
-  }, [selectedCollection]);
-
-  // Remember the active tab so the logo / Back return to it (e.g. opening a
-  // document from the Documents tab and coming back).
-  useEffect(() => {
-    rememberLastView(docView);
-  }, [docView]);
+    if (vaultUserId !== null) rememberVaultView(vaultUserId, docView);
+  }, [docView, vaultUserId]);
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [selectedMultipartRows, setSelectedMultipartRows] = useState<
@@ -937,6 +970,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   const recent = useRecentFolders(
     destinationSettled ? selectedLookup.data : undefined,
     recentFoldersOpen,
+    vaultUserId,
   );
   const recentFolders = recent.folders;
   const selectedCollectionRow =
@@ -952,9 +986,13 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   const folderSearch = useCollectionSearch(searchQuery ?? "", "view", {
     enabled: searchQuery !== undefined,
   });
-  const folderLevel = useCollectionChildren(selectedCollectionRow?.id ?? null, {
-    enabled:
-      searchQuery === undefined && (selectedCollection === null || selectedCollectionRow !== null),
+  // A destination named by id reads its children alongside the lookup instead of
+  // after it; the server authorizes the child page itself, and nothing renders
+  // until the lookup confirms the destination (`foldersReady`).
+  const folderParentId =
+    selectedCollection === null ? null : (selectedCollectionRow?.id ?? selectedCollectionId);
+  const folderLevel = useCollectionChildren(folderParentId, {
+    enabled: searchQuery === undefined && (selectedCollection === null || folderParentId !== null),
   });
   const folderPages = searchQuery !== undefined ? folderSearch : folderLevel;
   const foldersReady =
@@ -1006,13 +1044,11 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   const browseReady = projectionReady && currentRefresh === null;
   const orderedItems = useMemo<LibraryItem[]>(
     () =>
-      modelQuery.data?.pages.flatMap((page) =>
-        page.items.map((entry): LibraryItem =>
-          entry.kind === "model"
-            ? { kind: "model", value: entry.model }
-            : { kind: "multipart", value: entry.multipart },
-        ),
-      ) ?? [],
+      uniqueEntries(modelQuery.data?.pages ?? []).map((entry): LibraryItem =>
+        entry.kind === "model"
+          ? { kind: "model", value: entry.model }
+          : { kind: "multipart", value: entry.multipart },
+      ),
     [modelQuery.data],
   );
   // A filter lists matching Models from the whole subtree, so the open folder's
@@ -1079,7 +1115,6 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
     modelQuery.data,
   ]);
   const [settledSnapshot, setSettledSnapshot] = useState(nextSnapshot);
-  const lookupStatus = selectedLookup.error ? parseApiError(selectedLookup.error).status : null;
   const unavailableCollection =
     selectedCollection !== null &&
     selectedLookup.isError &&
@@ -1164,7 +1199,10 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
       await queryClient.cancelQueries({ queryKey: folderKey, exact: true });
       if (!isCurrent()) return;
       await Promise.all([
-        queryClient.resetQueries(
+        // Re-read every loaded page from a fresh first page and swap them in
+        // together. A reset would drop the grid to its first page while the
+        // rest arrive, collapsing the scroll range under a reading viewer.
+        queryClient.refetchQueries(
           { queryKey: libraryBrowseKeys.pages(browseParams), exact: true },
           { throwOnError: true },
         ),
@@ -1214,14 +1252,43 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
     }
   }
 
-  const refreshRequired =
-    authority.refreshRequired || modelQuery.refreshRequired || currentRefresh !== null;
-  const libraryItems = snapshot?.items ?? [];
-  const visibleModels = libraryItems.flatMap((item) => (item.kind === "model" ? [item.value] : []));
-  const visibleMultipartModels = libraryItems.flatMap((item) =>
-    item.kind === "multipart" ? [item.value] : [],
-  );
-  const visibleCollections = snapshot?.collections ?? [];
+  // A continuation reads after the last card shown, so a catalog change alone
+  // (a scan) never stops scrolling; the settle below refreshes the rows above.
+  // An access change or a refresh replacing the pages does.
+  const continuationBlocked =
+    modelQuery.refreshRequired || currentRefresh !== null || authority.authorizationChanged;
+  // Keep the loaded order and positions with the browse result. Toggling a
+  // card or opening a menu must not rebuild them for every page loaded so far.
+  const {
+    libraryItems,
+    visibleCollections,
+    visibleModels,
+    visibleMultipartModels,
+    modelPositions,
+    shownKeys,
+  } = useMemo(() => {
+    const libraryItems = snapshot?.items ?? [];
+    const visibleCollections = snapshot?.collections ?? [];
+    const visibleModels: ModelListItem[] = [];
+    const visibleMultipartModels: MultipartModelListItem[] = [];
+    const modelPositions = new Map<number, number>();
+    for (const item of libraryItems) {
+      if (item.kind === "model") {
+        modelPositions.set(item.value.id, visibleModels.length);
+        visibleModels.push(item.value);
+      } else {
+        visibleMultipartModels.push(item.value);
+      }
+    }
+    return {
+      libraryItems,
+      visibleCollections,
+      visibleModels,
+      visibleMultipartModels,
+      modelPositions,
+      shownKeys: entryKeys(visibleCollections, libraryItems),
+    };
+  }, [snapshot]);
   const [collectionCardTarget, setCollectionCardTarget] = useState<{
     entry: LibraryEntry;
     id: number;
@@ -1426,13 +1493,12 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   // What turned up since this view was last read eases in once; everything
   // already on screen keeps its place. A different folder, filter or sort
   // starts a new reading: its results settle in together instead.
-  const shownKeys = entryKeys(visibleCollections, libraryItems);
   const displayedHref = snapshot?.entry.href ?? null;
   const [arrival, setArrival] = useState<{
     href: string | null;
     keys: ReadonlySet<string>;
     arriving: ReadonlySet<string> | null;
-  }>({ href: displayedHref, keys: new Set(shownKeys), arriving: null });
+  }>(() => ({ href: displayedHref, keys: new Set(shownKeys), arriving: null }));
   if (displayedHref !== null) {
     if (arrival.href !== displayedHref) {
       setArrival({ href: displayedHref, keys: new Set(shownKeys), arriving: null });
@@ -1561,8 +1627,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   useThumbnailArrivals(visibleModels, thumbnails.refresh);
 
   function loadMore() {
-    if (hasMore && !loadingMore && !refreshRequired && !authority.authorizationChanged)
-      void modelQuery.loadMore();
+    if (hasMore && !loadingMore && !continuationBlocked) void modelQuery.loadMore();
   }
   // Reconcile changed pages in the background, including stale continuations.
   // Reading-position recovery reloads only the previously visited pages and
@@ -1572,7 +1637,10 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
     !authority.authorizationChanged &&
     ((currentRefresh === null && (authority.refreshRequired || modelQuery.refreshRequired)) ||
       currentRefresh?.status === "stale");
-  const lastSettled = useRef(0);
+  // A refresh can fail into "stale" before React commits its "pending" state,
+  // so the flag alone may never toggle. Each stale attempt re-arms the timer.
+  const staleRefresh = currentRefresh?.status === "stale" ? currentRefresh : null;
+  const settleCadence = useRef(QUIET_CADENCE);
   // The timer must survive re-renders, so it reads the latest refresh through a
   // ref instead of depending on an object that is new on every render.
   const settleNow = useRef<() => void>(() => undefined);
@@ -1584,13 +1652,31 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
   });
   useEffect(() => {
     if (!settlesByItself) return;
-    const wait = Math.max(800, lastSettled.current + 4000 - Date.now());
-    const timer = setTimeout(() => {
-      lastSettled.current = Date.now();
+    const { interval, wait } = settleDelay(settleCadence.current, Date.now());
+    // Replacing the pages re-renders every card. Wait for the reader to stop
+    // scrolling so the swap does not land in the middle of a gesture.
+    const main = startupContent.current;
+    let scrolledAt = Number.NEGATIVE_INFINITY;
+    const onScroll = () => {
+      scrolledAt = Date.now();
+    };
+    main?.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    let timer: ReturnType<typeof setTimeout>;
+    const settle = () => {
+      const quiet = scrollQuietWait(scrolledAt, Date.now());
+      if (quiet > 0) {
+        timer = setTimeout(settle, quiet);
+        return;
+      }
+      settleCadence.current = afterSettle(interval, Date.now());
       settleNow.current();
-    }, wait);
-    return () => clearTimeout(timer);
-  }, [settlesByItself]);
+    };
+    timer = setTimeout(settle, wait);
+    return () => {
+      clearTimeout(timer);
+      main?.removeEventListener("scroll", onScroll, true);
+    };
+  }, [settlesByItself, staleRefresh]);
 
   useLayoutEffect(() => {
     refreshForAuthority.current = () => reading.refresh(refresh);
@@ -1647,64 +1733,72 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
     [setTagTarget, setTagDialogOpen],
   );
 
-  const selectionOrder = useRef(sortedModels);
+  // Keep the gesture callback stable across toggles. Each gesture reads the
+  // order and selection from the same commit, even during a pending render.
+  const selectionInputs = useRef({
+    sortedModels,
+    modelPositions,
+    selectedIds,
+    selectedCollectionRows,
+  });
   useLayoutEffect(() => {
-    selectionOrder.current = sortedModels;
-  }, [sortedModels]);
-  const toggleSelect = useCallback(
-    (id: number, range = false) => {
-      // Capture this gesture once; React may replay the state updater.
-      const sortedModels = Array.from(
-        new Map(selectionOrder.current.map((model) => [model.id, model])).values(),
-      );
-      const clicked = sortedModels.find((model) => model.id === id);
-      const selection = clicked
-        ? modelSelection(clicked, selectedIds, selectedCollectionRows.values())
-        : ({ kind: "none" } as const);
-      if (selection.kind === "implied") {
-        lastSelectedModelId.current = id;
-        const remaining = new Map(selectedCollectionRows);
-        for (const collection of selection.collections) remaining.delete(collection.id);
-        setSelectedCollectionRows(remaining);
-        const explicit = new Set(selectedIds);
-        explicit.delete(id);
-        for (const model of sortedModels) {
-          if (
-            model.id !== id &&
-            modelSelection(model, selectedIds, selection.collections).kind === "implied" &&
-            modelSelection(model, selectedIds, remaining.values()).kind !== "implied"
-          ) {
-            explicit.add(model.id);
-            selectedModelSnapshot.current.set(model.id, model);
-          }
-        }
-        setSelectedIds(explicit);
-        return;
-      }
-      const anchor = lastSelectedModelId.current;
-      const selectingRange = range && anchor !== null;
-      const from = selectingRange ? sortedModels.findIndex((model) => model.id === anchor) : -1;
-      const to = sortedModels.findIndex((model) => model.id === id);
-      const rangeModels =
-        from >= 0 && to >= 0 ? sortedModels.slice(Math.min(from, to), Math.max(from, to) + 1) : [];
+    selectionInputs.current = { sortedModels, modelPositions, selectedIds, selectedCollectionRows };
+  }, [sortedModels, modelPositions, selectedIds, selectedCollectionRows]);
+  const toggleSelect = useCallback((id: number, range = false) => {
+    const { sortedModels, modelPositions, selectedIds, selectedCollectionRows } =
+      selectionInputs.current;
+    const to = modelPositions.get(id);
+    const clicked = to === undefined ? undefined : sortedModels[to];
+    const selection = clicked
+      ? modelSelection(clicked, selectedIds, selectedCollectionRows.values())
+      : ({ kind: "none" } as const);
+    if (selection.kind === "implied") {
       lastSelectedModelId.current = id;
-      const explicitRange = rangeModels.filter(
-        (model) =>
-          modelSelection(model, selectedIds, selectedCollectionRows.values()).kind !== "implied",
-      );
-      for (const model of explicitRange) selectedModelSnapshot.current.set(model.id, model);
-      if (clicked) selectedModelSnapshot.current.set(id, clicked);
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        if (selectingRange && rangeModels.length > 0)
-          explicitRange.forEach((model) => next.add(model.id));
-        else if (next.has(id)) next.delete(id);
-        else next.add(id);
-        return next;
-      });
-    },
-    [selectedIds, selectedCollectionRows],
-  );
+      const remaining = new Map(selectedCollectionRows);
+      for (const collection of selection.collections) remaining.delete(collection.id);
+      setSelectedCollectionRows(remaining);
+      const explicit = new Set(selectedIds);
+      explicit.delete(id);
+      for (const model of sortedModels) {
+        if (
+          model.id !== id &&
+          modelSelection(model, selectedIds, selection.collections).kind === "implied" &&
+          modelSelection(model, selectedIds, remaining.values()).kind !== "implied"
+        ) {
+          explicit.add(model.id);
+          selectedModelSnapshot.current.set(model.id, model);
+        }
+      }
+      setSelectedIds(explicit);
+      return;
+    }
+    const anchor = lastSelectedModelId.current;
+    const selectingRange = range && anchor !== null;
+    const from = selectingRange ? modelPositions.get(anchor) : undefined;
+    const rangeModels =
+      from !== undefined && to !== undefined
+        ? sortedModels.slice(Math.min(from, to), Math.max(from, to) + 1)
+        : [];
+    lastSelectedModelId.current = id;
+    const explicitRange =
+      selectedCollectionRows.size === 0
+        ? rangeModels
+        : rangeModels.filter(
+            (model) =>
+              modelSelection(model, selectedIds, selectedCollectionRows.values()).kind !==
+              "implied",
+          );
+    for (const model of explicitRange) selectedModelSnapshot.current.set(model.id, model);
+    if (clicked) selectedModelSnapshot.current.set(id, clicked);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (selectingRange && rangeModels.length > 0)
+        explicitRange.forEach((model) => next.add(model.id));
+      else if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   const lastSelectedMultipartId = useRef<number | null>(null);
   function toggleMultipartSelect(id: number, range = false) {
@@ -1853,9 +1947,9 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
       try {
         await operation(collection);
         succeeded += 1;
-      } catch {
+      } catch (error) {
         failed += 1;
-        failedFolders.push(collection.display_path);
+        failedFolders.push(folderFailure(collection, userMessage(error)));
       }
     }
     if (succeeded) toast.success(uiText(success, { count: succeeded }));
@@ -1914,14 +2008,10 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
           requireSessionVersion(session);
           succeeded += 1;
           movedCollections.push(collection);
-        } catch {
+        } catch (error) {
           requireSessionVersion(session);
           failed += 1;
-          failureDetails.push(
-            uiText("Folder: {value1}", {
-              value1: collection.display_path,
-            }),
-          );
+          failureDetails.push(folderFailure(collection, userMessage(error)));
         }
       }
       if (succeeded)
@@ -2203,6 +2293,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
     !authority.authorizationChanged &&
     (visibleModels.length > 0 || inspectorIntent?.open === true);
   const inspectorOpen = inspectorAvailable && !!inspectorIntent?.open;
+  const inspectorCoversGrid = useMediaQuery("(max-width: 767px)") && inspectorOpen;
   const [preferredInspectorWidth, setPreferredInspectorWidth] = useState(storedInspectorWidth);
   const chooseInspectorWidth = useCallback((width: number | null) => {
     setPreferredInspectorWidth(width);
@@ -2597,13 +2688,6 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
       }),
     [],
   );
-  // Warm the dialog's code once the Library is usable, so the first Upload
-  // does not wait for its download.
-  useEffect(() => {
-    if (!browseReady || !canUploadToVault) return;
-    const id = window.setTimeout(() => void loadUploadModal(), 1500);
-    return () => window.clearTimeout(id);
-  }, [browseReady, canUploadToVault]);
   function closeUpload() {
     setUploadOpen(false);
     if (uploadRequested) {
@@ -2942,12 +3026,17 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
     </div>
   ) : null;
 
-  // Creating a collection acts on the folder, not on the models being filtered.
+  // On phones the collection count determines where Create and the model
+  // toolbar belong. Don't expose either at a temporary tap position.
+  const awaitingFolderLayout = loading && !capacityReady && !foldersHidden && docView === "models";
   const newCollectionButton = (
     <Button
       variant="outline"
       size="xs"
-      className="shrink-0 @3xl/library:h-8"
+      className={cn(
+        "shrink-0 @max-[40rem]/library:size-11 @max-[40rem]/library:p-0 @3xl/library:h-8",
+        awaitingFolderLayout && "max-sm:hidden",
+      )}
       disabled={!canCreateCollection}
       title={
         canAdminSelectedCollection
@@ -2957,7 +3046,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
       onClick={handleOpenCreateCollection}
     >
       <FolderPlus className="h-4 w-4" aria-hidden />
-      {uiText("New collection")}
+      <span className="@max-[40rem]/library:sr-only">{uiText("New collection")}</span>
     </Button>
   );
   function openMultipartDraft(models: ModelListItem[] = []) {
@@ -2983,14 +3072,25 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
     <Button
       variant="outline"
       size="xs"
-      className="shrink-0 @3xl/library:h-8"
+      className="shrink-0 @max-[40rem]/library:size-11 @max-[40rem]/library:p-0 @3xl/library:h-8"
+      title={t("multipart.new")}
       onClick={() => openMultipartDraft()}
     >
-      <Boxes className="h-4 w-4" aria-hidden />
-      {t("multipart.new")}
+      <MultipartSet className="h-4 w-4" aria-hidden />
+      <span className="@max-[40rem]/library:sr-only">{t("multipart.new")}</span>
     </Button>
   ) : null;
-  const showNewCollectionCard = canCreateCollection && !loading && visibleCollections.length > 0;
+  // Keep the header and the create row with the displayed folder until the
+  // destination commits. A pending lookup must not move an action under a tap.
+  const displayedParent = snapshot ? (displayedCollection?.path ?? null) : selectedCollection;
+  const showNewCollectionCard =
+    (visibleCollections.length > 0 || reservedCollections > 0) &&
+    (snapshot
+      ? !!user?.is_superuser || displayedCollection?.effective_role === "admin"
+      : canCreateCollection);
+  const compactLibraryHeader =
+    displayedParent === null &&
+    (awaitingFolderLayout || showNewCollectionCard || !canCreateCollection || !canCreateMultipart);
 
   const libraryMoreActions = (
     <>
@@ -3100,6 +3200,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
       open={moreOpen}
       returnFocusRef={toolbarMenuOpener}
       onOpenChange={setMoreOpen}
+      portal
       align="end"
       contentClassName="w-64 border border-border bg-popover p-1 text-popover-foreground shadow-lg"
       trigger={
@@ -3139,7 +3240,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                 aria-label={uiText("Include subfolders")}
                 disabled={loading}
                 onClick={() => setModelScope(includeSubfolders ? "here" : "all")}
-                className="aria-pressed:bg-accent aria-pressed:text-accent-foreground aria-pressed:hover:bg-muted dark:hover:bg-surface-container-highest dark:aria-pressed:bg-surface-bright dark:aria-pressed:hover:bg-surface-bright"
+                className="aria-pressed:bg-accent aria-pressed:text-accent-foreground dark:aria-pressed:bg-surface-bright dark:aria-pressed:hover:bg-surface-bright"
               >
                 <SubfolderScopeIcon className="h-3.5 w-3.5 shrink-0" aria-hidden />
                 <span className="library-toolbar-label">{uiText("Include subfolders")}</span>
@@ -3391,17 +3492,23 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
             }}
           />
         )}
+        {/* bg-local paints the background inside the scrolled content, so
+            Chrome sees opaque content and scrolls the grid on the compositor
+            without giving up LCD text. With the background painted behind
+            the scroller, a display at 100% or 125% scaling scrolled on the
+            main thread: every wheel step waited for script, layout and paint. */}
         <main
           ref={startupContent}
           tabIndex={-1}
           aria-busy={reading.status === "restoring"}
+          inert={inspectorCoversGrid}
           data-inspector-open={inspectorOpen || undefined}
           data-inspector-moving={inspectorMotion.moving || undefined}
           data-inspector-grid={docView === "models" || undefined}
           data-inspector-layout={docView === "models" ? "grid" : undefined}
           data-inspector-compact-dock={(compact && !!inspectorDock) || undefined}
           style={inspectorDockStyle}
-          className="@container/library relative flex min-w-0 flex-1 flex-col overflow-y-auto bg-background pb-24 md:pb-0"
+          className="@container/library relative flex min-w-0 flex-1 flex-col overflow-y-auto bg-background bg-local"
           onDragEnter={onMainDragEnter}
           onDragOver={onMainDragOver}
           onDragLeave={onMainDragLeave}
@@ -3454,7 +3561,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
           {/* Breadcrumb */}
           <LibraryBreadcrumbs>
             <CollectionBreadcrumbs items={breadcrumbs} onNavigate={handleCollectionChange}>
-              {availableRecentFolders.length > 0 && (
+              {(recent.hasFolders || recentFoldersOpen) && (
                 <DropdownMenu
                   className="ml-2 shrink-0 border-l border-border pl-2"
                   open={recentFoldersOpen}
@@ -3481,11 +3588,25 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                   <p className="px-2.5 py-1.5 font-mono text-3xs uppercase tracking-wider text-muted-foreground">
                     {uiText("Recent folders")}
                   </p>
+                  {recent.pending && (
+                    <p role="status" className="px-2.5 py-2 text-xs text-muted-foreground">
+                      {uiText("Loading…")}
+                    </p>
+                  )}
+                  {!recent.pending && recent.unavailable && (
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs">
+                      <span role="status">{uiText("Unavailable")}</span>
+                      {recent.canRetry && (
+                        <Button type="button" variant="ghost" size="xs" onClick={recent.retry}>
+                          {uiText("Retry")}
+                        </Button>
+                      )}
+                    </div>
+                  )}
                   {availableRecentFolders.map((folder) => (
                     <button
                       key={folder.id ?? folder.path}
                       title={folder.label}
-                      disabled={folder.unavailable}
                       role="menuitem"
                       type="button"
                       onClick={() => {
@@ -3495,10 +3616,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                       className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-left text-xs transition-colors hover:bg-popover-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                      <span className="min-w-0 truncate">
-                        {folder.label}
-                        {folder.unavailable ? ` — ${uiText("Unavailable")}` : ""}
-                      </span>
+                      <span className="min-w-0 truncate">{folder.label}</span>
                     </button>
                   ))}
                   <button
@@ -3518,9 +3636,14 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
           </LibraryBreadcrumbs>
 
           {/* The pane owns breakpoints: an open outliner also consumes horizontal room. */}
-          <div className="library-collection-header px-4 sm:px-6">
-            <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-4 gap-y-1">
-              <div className="library-collection-identity min-w-0 flex-[1_1_100%] @2xl/library:flex-1">
+          <div
+            className="library-collection-header px-4 sm:px-6"
+            data-folder={displayedCollection ? true : undefined}
+          >
+            <div className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-2 sm:justify-between sm:gap-x-4 sm:gap-y-1">
+              <div
+                className={`library-collection-identity min-w-0 flex-[1_1_100%] @2xl/library:flex-1 ${compactLibraryHeader ? "max-sm:flex-[1_1_7rem]" : ""}`}
+              >
                 <InlineTitleEditor
                   fieldLabel={uiText("inbox.collectionName")}
                   maxLength={COLLECTION_NAME_LIMIT}
@@ -3541,31 +3664,36 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                   busy={collectionRenameBusy}
                 />
                 <div className="library-collection-meta flex flex-wrap items-center">
-                  {collectionOverview && !displayedCollection && (
-                    <span className="library-meta-part">
-                      {uiText("library.header.collections", { count: visibleCollections.length })}
-                    </span>
-                  )}
-                  {displayedCollection && displayedCollection.child_count > 0 && (
-                    <span className="library-meta-part">
-                      {uiText("library.header.collections", {
-                        count: displayedCollection.child_count,
-                      })}
-                    </span>
-                  )}
-                  {browseTotal !== undefined &&
-                    (displayedCollection?.path ?? null) === selectedCollection && (
+                  <div className="library-collection-counts contents">
+                    {collectionOverview && !displayedCollection && (
                       <span className="library-meta-part">
-                        {displayedCollection && (searchQuery || foldersHidden)
-                          ? uiText("library.header.filteredCount", {
-                              count: browseTotal,
-                              total: displayedCollection.model_count,
-                            })
-                          : uiText(hasMultipartResults ? "library.header.items" : "counts.models", {
-                              count: browseTotal,
-                            })}
+                        {uiText("library.header.collections", { count: visibleCollections.length })}
                       </span>
                     )}
+                    {displayedCollection && displayedCollection.child_count > 0 && (
+                      <span className="library-meta-part">
+                        {uiText("library.header.collections", {
+                          count: displayedCollection.child_count,
+                        })}
+                      </span>
+                    )}
+                    {browseTotal !== undefined &&
+                      (displayedCollection?.path ?? null) === selectedCollection && (
+                        <span className="library-meta-part">
+                          {displayedCollection && (searchQuery || foldersHidden)
+                            ? uiText("library.header.filteredCount", {
+                                count: browseTotal,
+                                total: displayedCollection.model_count,
+                              })
+                            : uiText(
+                                hasMultipartResults ? "library.header.items" : "counts.models",
+                                {
+                                  count: browseTotal,
+                                },
+                              )}
+                        </span>
+                      )}
+                  </div>
                   {displayedCollection && (
                     <>
                       <CollectionHeaderTags
@@ -3584,7 +3712,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                       />
                     </>
                   )}
-                  {selectedCollection !== null && loading && (
+                  {loading && (selectedCollection !== null || awaitingFolderLayout) && (
                     <CollectionHeaderSkeleton hasDescription={destinationCollection?.has_readme} />
                   )}
                 </div>
@@ -3592,6 +3720,8 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
               {!showNewCollectionCard && newCollectionButton}
               {newMultipartButton}
               <Button
+                onPointerEnter={canUploadToVault ? warmUploadModal : undefined}
+                onFocus={warmUploadModal}
                 onClick={() => {
                   setDropPreload(null);
                   setDropCollection(null);
@@ -3603,9 +3733,9 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                     ? uiText("Upload artifacts")
                     : uiText("Sign in and get edit access to upload")
                 }
-                className="shrink-0 @3xl/library:h-8 @3xl/library:text-xs"
+                className="shrink-0 @max-[40rem]/library:ml-auto @max-[40rem]/library:h-11 @max-[23rem]/library:px-2 @3xl/library:h-8 @3xl/library:text-xs"
               >
-                <Upload className="h-4 w-4" aria-hidden />
+                <Upload className="size-4 @max-[23rem]/library:hidden" aria-hidden />
                 {uiText("Upload")}
               </Button>
             </div>
@@ -3818,13 +3948,23 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                     <CollectionStrip
                       total={reservedCollections}
                       overview={false}
+                      hasCreateCard={showNewCollectionCard}
                       resetKey={selectedCollection ?? ""}
                     >
-                      {(singleRow, onColumns) => (
+                      {(singleRow, onColumns, visibleCount) => (
                         <LibraryItems
-                          items={Array.from({ length: reservedCollections }, (_, index) => index)}
+                          items={[
+                            ...Array.from({ length: visibleCount }, (_, index) => index),
+                            ...(showNewCollectionCard ? ["create" as const] : []),
+                          ]}
                           itemKey={(index) => `collection-placeholder:${index}`}
-                          renderItem={() => <div className="library-collection-placeholder" />}
+                          renderItem={(index) =>
+                            index === "create" ? (
+                              <NewCollectionPlaceholder />
+                            ) : (
+                              <div className="library-collection-placeholder" />
+                            )
+                          }
                           scrollRef={startupContent}
                           readingRenderers={readingRenderers}
                           readingId="collections-placeholder"
@@ -3849,6 +3989,14 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                     <CollectionStrip
                       total={visibleCollections.length}
                       overview={collectionOverview}
+                      restoreIndex={
+                        reading.restoringKey
+                          ? visibleCollections.findIndex(
+                              (collection) =>
+                                `collection:${collection.id}` === reading.restoringKey,
+                            )
+                          : undefined
+                      }
                       hasCreateCard={showNewCollectionCard}
                       resetKey={displayedPath ?? ""}
                     >
@@ -3866,10 +4014,14 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                           }
                           renderItem={(collection) =>
                             collection === "create" ? (
-                              <NewCollectionCard
-                                maxLength={COLLECTION_NAME_LIMIT}
-                                onCreate={(name) => saveNewCollection(name, true)}
-                              />
+                              canCreateCollection && displayedParent === selectedCollection ? (
+                                <NewCollectionCard
+                                  maxLength={COLLECTION_NAME_LIMIT}
+                                  onCreate={(name) => saveNewCollection(name, true)}
+                                />
+                              ) : (
+                                <NewCollectionPlaceholder />
+                              )
                             ) : (
                               <LibraryCardFill
                                 identity={cardIdentity}
@@ -3955,7 +4107,13 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                 <FolderArchives collectionId={displayedCollection?.id ?? null} />
               )}
 
-              <div ref={modelsContent} className="library-model-content flex flex-1 flex-col">
+              <div
+                ref={modelsContent}
+                className={cn(
+                  "library-model-content flex flex-1 flex-col",
+                  awaitingFolderLayout && "max-sm:invisible",
+                )}
+              >
                 {!collectionOverview && (
                   <div className="library-model-toolbar-wrap px-4 sm:px-6">{libraryToolbar}</div>
                 )}
@@ -4107,11 +4265,13 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                               }
                               selectable={selectMode}
                               selected={
-                                modelSelection(
-                                  item.value,
-                                  selectedIds,
-                                  selectedCollectionRows.values(),
-                                ).kind !== "none"
+                                selectedCollectionRows.size === 0
+                                  ? selectedIds.has(item.value.id)
+                                  : modelSelection(
+                                      item.value,
+                                      selectedIds,
+                                      selectedCollectionRows.values(),
+                                    ).kind !== "none"
                               }
                               onToggleSelect={auth.isAuthenticated ? toggleSelect : undefined}
                               draggable={canUploadToVault && !selectMode}
@@ -4126,6 +4286,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                       scrollRef={startupContent}
                       readingRenderers={readingRenderers}
                       readingId="models"
+                      expectedCount={browseTotal}
                       layout="grid"
                       freezeInspectorTracks={inspectorOpen}
                       onInspectorDockChange={receiveInspectorDock}
@@ -4144,8 +4305,10 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
                       folders
                     />
                     <LoadMore
-                      paused={reading.status === "restoring" || !browseReady}
-                      hasMore={hasMore && !refreshRequired}
+                      // A blocked continuation pauses instead of unmounting, so
+                      // the grid's foot keeps its height through a refresh.
+                      paused={reading.status === "restoring" || !browseReady || continuationBlocked}
+                      hasMore={hasMore}
                       loading={loadingMore}
                       failed={modelQuery.isFetchNextPageError}
                       onClick={loadMore}
@@ -4161,6 +4324,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
             key={entry.session}
             id={inspectorIntent.id}
             open={inspectorOpen}
+            coversGrid={inspectorCoversGrid}
             focusOnOpen={inspectorIntent.focusTarget === "details"}
             motionLocked={inspectorMotion.moving}
             summary={visibleModels.find((model) => model.id === inspectorIntent.id)}
@@ -4399,18 +4563,21 @@ function LoadMore({
             ref={sentinel}
             data-load-more-sentinel
             aria-hidden
-            className="pointer-events-none absolute bottom-0 h-[600px] w-full"
+            className="library-load-more-sentinel pointer-events-none absolute bottom-0 w-full"
           />
         )}
-        {loading ? (
-          <span role="status" className="text-xs text-muted-foreground">
-            {uiText("Loading...")}
-          </span>
-        ) : failed ? (
-          <Button variant="outline" onClick={onClick}>
-            {uiText("Retry")}
-          </Button>
-        ) : null}
+        {/* One height for idle, loading and retry, so the foot never moves. */}
+        <div className="flex h-9 items-center justify-center">
+          {loading ? (
+            <span role="status" className="text-xs text-muted-foreground">
+              {uiText("Loading...")}
+            </span>
+          ) : failed ? (
+            <Button variant="outline" onClick={onClick}>
+              {uiText("Retry")}
+            </Button>
+          ) : null}
+        </div>
       </div>
     </Localized>
   );
@@ -4450,8 +4617,7 @@ function viewportPageSize(node: HTMLElement, columns: number, selector: string):
   const gap = Number.isFinite(rowGap) ? rowGap : 0;
   const available = Math.max(0, main.getBoundingClientRect().bottom - firstRect.top);
   const rows = Math.max(1, Math.ceil((available + gap) / (firstRect.height + gap)));
-  // Browse's maximum page size is 100; a taller surface continues automatically.
-  return Math.min(100, columns * rows);
+  return libraryPageSize(columns, rows);
 }
 
 export function ModelGridSkeleton({

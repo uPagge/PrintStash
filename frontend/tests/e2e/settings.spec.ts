@@ -265,14 +265,13 @@ test.describe("settings route", () => {
       await page.addInitScript((value) => localStorage.setItem("printstash.theme", value), theme);
       await page.goto("/settings?section=design");
       await collapseNavigationSidebar(page);
-      const token = theme === "dark" ? "--surface-container-high" : "--card";
       const dropdowns = [
         page.getByRole("combobox", { name: "Display currency", exact: true }),
         page.getByRole("combobox", { name: "Metric 1", exact: true }),
         page.getByRole("combobox", { name: "Metric 2", exact: true }),
         page.getByRole("combobox", { name: "Metric 3", exact: true }),
       ];
-      async function checkFill(field: (typeof dropdowns)[number], surface = token) {
+      async function checkFill(field: (typeof dropdowns)[number], surface = "--field-surface") {
         const { actual, expected } = await field.evaluate((element, surface) => {
           const style = getComputedStyle(element);
           const canvas = document.createElement("canvas").getContext("2d")!;
@@ -402,7 +401,7 @@ test.describe("settings route", () => {
     );
     await expect(page.getByLabel("Keep deleted items for")).toBeVisible();
 
-    const panel = page.getByRole("region", { name: "Deleted models and multipart sets" });
+    const panel = page.getByRole("region", { name: "Deleted items" });
     const toolbar = panel.getByRole("group", { name: "Trash selection" });
     const selectAll = toolbar.getByRole("checkbox", { name: "Select all deleted items" });
     const selectRow = panel.getByRole("checkbox", { name: /Select deleted model/ });
@@ -487,7 +486,7 @@ test.describe("settings route", () => {
     await page.addInitScript(() => localStorage.setItem("printstash.theme", "dark"));
     await page.goto("/settings?section=trash");
     await collapseNavigationSidebar(page);
-    const trash = page.getByRole("region", { name: "Deleted models and multipart sets" });
+    const trash = page.getByRole("region", { name: "Deleted items" });
     await expect(trash.getByText("Expired", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Review expired" }).click();
 
@@ -773,7 +772,7 @@ test.describe("settings route", () => {
       page.getByText("Preview or metadata failures across the library: 1", { exact: false }),
     ).toBeVisible();
     await page.getByRole("tab", { name: "Worker settings" }).click();
-    await expect(page.getByLabel("Concurrency for derive.native")).toHaveValue("2");
+    await expect(page.getByLabel("Concurrency for Native derivation")).toHaveValue("2");
     await expect(page.getByText("mock-host")).toBeVisible();
     await page.getByRole("tab", { name: "All work types" }).click();
 
@@ -804,7 +803,7 @@ test.describe("settings route", () => {
       page.getByRole("progressbar", { name: "Preview of skadis kitchen roll screw" }),
     ).toHaveAttribute("aria-valuenow", "45");
     await expect(page.getByText(/Open the model and look in Files/)).toBeVisible();
-    await expect(page.getByLabel("Concurrency for derive.native")).toHaveCount(0);
+    await expect(page.getByLabel("Concurrency for Native derivation")).toHaveCount(0);
     await expect(page.getByRole("tab", { name: "All work types" })).toBeVisible();
 
     await page.getByRole("link", { name: "Browse models" }).click();

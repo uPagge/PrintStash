@@ -28,6 +28,7 @@ const capabilityGroups = [
     keys: [
       ["can_live_status", "Live status"],
       ["can_measure_consumption", "Measured filament consumption"],
+      ["can_import_history", "Print history"],
     ],
   },
 ] as const;
@@ -137,7 +138,7 @@ export function PrinterDiagnosticsPanel({
           )}
         </div>
         {result?.checks.length ? (
-          <div className="overflow-x-auto">
+          <div className="@container/checks overflow-x-auto">
             <table className="printer-check-table" aria-label={uiText("Connection check results")}>
               <thead>
                 <tr>

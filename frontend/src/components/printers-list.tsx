@@ -3,6 +3,11 @@
 import { FleetAnalytics } from "@/components/fleet-analytics";
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-client";
+import {
+  useCameraCatalog,
+  useFleetCameraPrinters,
+  CameraViewer,
+} from "@/features/printers/cameras";
 import { usePrinterSettingsCommand } from "@/features/printers/settings-edit";
 import { PrinterSettingsReview } from "@/features/printers/settings-review";
 
@@ -10,16 +15,18 @@ import { knownUiText, uiText } from "@/lib/locale";
 import { useUiLocale } from "@/lib/i18n";
 
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { OutletChange } from "@/features/printers/energy";
 import { Link } from "@/lib/link";
 import {
   PrinterRead,
   type FleetPrinterTelemetry,
+  type FleetSpoolLevel,
   type FleetSummary,
   type PrinterCreate,
   type PrinterStatus,
 } from "@/types";
 import { FLEET_LIVE_REFRESH_MS, usePrinterCatalogCommands } from "@/features/printers/queries";
-import { useFleetSummary, usePrinters } from "@/lib/queries";
+import { useFleetSpoolLevels, useFleetSummary, usePrinters } from "@/lib/queries";
 import { toast } from "@/lib/toast";
 import { useAuth } from "@/lib/auth-context";
 import {
@@ -41,7 +48,7 @@ import { Input, inputClasses } from "@/components/ui/input";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { PageHeader } from "@/components/ui/page-header";
-import { useSearchParams } from "@/lib/navigation";
+import { usePathname, useRouter, useSearchParams } from "@/lib/navigation";
 import { TabBar } from "@/components/ui/tabs";
 import { Localized } from "@/components/ui/localized";
 import { useOptionalI18n } from "@/lib/i18n";
@@ -57,9 +64,11 @@ import {
 } from "@/lib/printer-card-display";
 import { printerArtwork } from "@/lib/orca-printer-images";
 import { formatNumber } from "@/lib/format";
-import { PrinterProgress } from "@/components/printer-telemetry";
+import { FleetFeeds, FleetPower, type FleetLoadedSlot } from "@/components/fleet-card-supplies";
+import { PrinterProgress } from "@/components/printer-progress";
 import {
   ArrowUpRight,
+  Camera,
   Check,
   Fan,
   Layers,
@@ -78,6 +87,11 @@ const FleetAddJobDialog = lazy(() =>
   import("./fleet-add-job").then((module) => ({ default: module.FleetAddJobDialog })),
 );
 
+const PrinterOutletSettings = lazy(() =>
+  import("@/features/printers/energy").then((module) => ({
+    default: module.PrinterOutletSettings,
+  })),
+);
 const PrinterConnectionForm = lazy(() =>
   import("./printer-detail").then((module) => ({ default: module.PrinterSettings })),
 );
@@ -94,6 +108,16 @@ const STATUS_PRIORITY = {
 } satisfies Record<PrinterStatus, number>;
 
 const FLEET_GROUPING_KEY = "printstash.fleet.group-printers";
+
+const FLEET_VIEWS = ["fleet", "queue", "maintenance", "analytics"] as const;
+type FleetView = (typeof FLEET_VIEWS)[number];
+
+/** Unknown or missing `tab` values open the fleet, the page's home view. */
+function fleetView(tab: string | null): FleetView {
+  return FLEET_VIEWS.find((view) => view === tab) ?? "fleet";
+}
+
+const NO_LEVELS: ReadonlyMap<string, FleetSpoolLevel> = new Map();
 
 function printerGroup(printer: PrinterRead): string | null {
   return printer.group?.trim() || null;
@@ -134,6 +158,8 @@ export function PrintersPage() {
   const queryClient = useQueryClient();
   useUiLocale();
   const { user } = useAuth();
+  const cameraPrinters = useFleetCameraPrinters(Boolean(user));
+  const [cameraTarget, setCameraTarget] = useState<PrinterRead | null>(null);
   const locale = useOptionalI18n()?.locale ?? "en";
   // Shared printers cache: catalog commands invalidate
   // queryKeys.printers, so this list refetches itself after add/delete.
@@ -145,6 +171,9 @@ export function PrintersPage() {
   const settingsFormId = useId();
   const [settingsFooter, setSettingsFooter] = useState<HTMLDivElement | null>(null);
   const [settingsTarget, setSettingsTarget] = useState<PrinterRead | null>(null);
+  // The outlet change picked in the connection editor, applied on its Save.
+  const [outlet, setOutlet] = useState<OutletChange>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<PrinterRead | null>(null);
   const [modelTarget, setModelTarget] = useState<PrinterRead | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -158,9 +187,17 @@ export function PrintersPage() {
     }
   });
   const searchParams = useSearchParams();
-  const [requestedView, setActiveView] = useState<"fleet" | "queue" | "maintenance" | "analytics">(
-    () => (searchParams.get("tab") === "queue" ? "queue" : "fleet"),
-  );
+  const router = useRouter();
+  const pathname = usePathname();
+  // The URL owns the tab so a reload or shared link reopens the same view.
+  const requestedView = fleetView(searchParams.get("tab"));
+  function setActiveView(next: FleetView) {
+    const target = new URLSearchParams(searchParams);
+    target.delete("job");
+    if (next === "fleet") target.delete("tab");
+    else target.set("tab", next);
+    router.replace(target.size ? `${pathname}?${target}` : pathname, { resetScroll: false });
+  }
   const [queueView, setQueueView] = useState<FleetQueueView>("queued");
   const [healthFilter, setHealthFilter] = useState<"ready" | "attention" | null>(null);
   const canSeeQueue = Boolean(
@@ -168,7 +205,13 @@ export function PrintersPage() {
   );
   const manageablePrinters = printers.filter((printer) => printer.access.can_admin);
   const canManagePrinters = Boolean(user?.is_superuser || manageablePrinters.length);
-  const activeView = requestedView === "analytics" && !user?.is_superuser ? "fleet" : requestedView;
+  const viewAllowed = {
+    fleet: true,
+    analytics: Boolean(user?.is_superuser),
+    queue: canSeeQueue,
+    maintenance: canManagePrinters,
+  } satisfies Record<FleetView, boolean>;
+  const activeView = viewAllowed[requestedView] ? requestedView : "fleet";
   const summaryQuery = useFleetSummary({
     refetchInterval: activeView === "fleet" ? FLEET_LIVE_REFRESH_MS : undefined,
   });
@@ -177,6 +220,21 @@ export function PrintersPage() {
     () => new Map(summary?.printers.map((row) => [row.printer_id, row])),
     [summary],
   );
+  const hasTrackedSpools = Boolean(
+    summary?.printers.some((row) =>
+      row.loaded_material_slots?.some((slot) => slot.spool_id != null),
+    ),
+  );
+  const levelsQuery = useFleetSpoolLevels({ enabled: activeView === "fleet" && hasTrackedSpools });
+  const spoolLevels = useMemo(() => {
+    const byPrinter = new Map<number, Map<string, FleetSpoolLevel>>();
+    for (const level of levelsQuery.data?.levels ?? []) {
+      const slots = byPrinter.get(level.printer_id) ?? new Map<string, FleetSpoolLevel>();
+      slots.set(level.slot_key, level);
+      byPrinter.set(level.printer_id, slots);
+    }
+    return byPrinter;
+  }, [levelsQuery.data]);
   const visiblePrinters = useMemo(
     () =>
       printers
@@ -228,9 +286,13 @@ export function PrintersPage() {
         key={printer.id}
         printer={printer}
         row={fleetRows.get(printer.id)}
+        levels={spoolLevels.get(printer.id) ?? NO_LEVELS}
         artworkPreference={artworkPreference}
         grouped={grouped}
         onSettings={setSettingsTarget}
+        onCamera={
+          cameraPrinters.data?.includes(printer.id) ? () => setCameraTarget(printer) : undefined
+        }
         onRemove={setDeleteTarget}
         onEditModel={setModelTarget}
       />
@@ -385,7 +447,7 @@ export function PrintersPage() {
                     }
                   />
                 </div>
-                <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
+                <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3 @max-[24rem]/fleet:w-full">
                   <Button
                     type="button"
                     variant="outline"
@@ -405,7 +467,7 @@ export function PrintersPage() {
                     aria-label={uiText("Group")}
                     value={selectedGroup ?? ""}
                     onChange={(event) => setSelectedGroup(event.target.value || null)}
-                    className="h-8 w-37.5 min-w-0 px-2.5 text-sm text-foreground"
+                    className="min-h-8 w-44 min-w-0 px-2.5 py-1 text-sm text-foreground wrap-anywhere @max-[24rem]/fleet:flex-[1_1_10rem]"
                   >
                     <option value="">{uiText("All groups")}</option>
                     {printerGroups.map(([name]) => (
@@ -531,17 +593,37 @@ export function PrintersPage() {
                 <PrinterConnectionForm
                   printer={settingsTarget}
                   canEdit={settingsTarget.access.can_admin}
-                  modalActions={{ formId: settingsFormId, target: settingsFooter }}
+                  modalActions={{
+                    formId: settingsFormId,
+                    target: settingsFooter,
+                    saveBlocked: outlet === "blocked",
+                    saving: savingSettings,
+                    setSaving: setSavingSettings,
+                  }}
                   onCancel={() => setSettingsTarget(null)}
                   onSaved={() => setSettingsTarget(null)}
+                  afterSave={outlet && outlet !== "blocked" ? outlet.commit : undefined}
                   onRemove={() => {
                     setDeleteTarget(settingsTarget);
                     setSettingsTarget(null);
                   }}
                 />
+                {/* Outside the connection form: the outlet editor submits its own form. */}
+                <PrinterOutletSettings
+                  printerId={settingsTarget.id}
+                  saving={savingSettings}
+                  onChange={setOutlet}
+                />
               </Suspense>
             )}
           </Modal>
+          {cameraTarget && (
+            <FleetCameraDialog
+              key={cameraTarget.id}
+              printer={cameraTarget}
+              onClose={() => setCameraTarget(null)}
+            />
+          )}
           {modelTarget && (
             <PrinterModelEditor
               key={modelTarget.id}
@@ -561,6 +643,21 @@ export function PrintersPage() {
         </div>
       </>
     </Localized>
+  );
+}
+
+function FleetCameraDialog({ printer, onClose }: { printer: PrinterRead; onClose: () => void }) {
+  const cameras = useCameraCatalog(printer.id);
+  return (
+    <Modal open onClose={onClose} title={printer.name} className="sm:max-w-3xl">
+      {cameras.isError ? (
+        <ErrorState message={userMessage(cameras.error)} onRetry={() => void cameras.refetch()} />
+      ) : cameras.data ? (
+        <CameraViewer printer={printer.id} cameras={cameras.data.cameras} />
+      ) : (
+        <Skeleton className="aspect-video w-full" />
+      )}
+    </Modal>
   );
 }
 
@@ -647,17 +744,21 @@ function FleetMetric({
 function FleetPrinterCard({
   printer,
   row,
+  levels,
   artworkPreference,
   grouped,
   onSettings,
+  onCamera,
   onRemove,
   onEditModel,
 }: {
   printer: PrinterRead;
   row: FleetPrinterRow | undefined;
+  levels: ReadonlyMap<string, FleetSpoolLevel>;
   artworkPreference: PrinterArtworkPreference;
   grouped: boolean;
   onSettings: (printer: PrinterRead) => void;
+  onCamera?: () => void;
   onRemove: (printer: PrinterRead) => void;
   onEditModel: (printer: PrinterRead) => void;
 }) {
@@ -670,13 +771,22 @@ function FleetPrinterCard({
   // Older servers publish only the display label for each loaded slot.
   const loadedSlots =
     row?.loaded_material_slots ??
-    row?.loaded_slots.map((label, index) => ({
+    row?.loaded_slots.map((label, index): FleetLoadedSlot => ({
       slot_key: String(index),
       label,
       material_type: null,
+      material_brand: null,
+      spool_filament_id: null,
       color_hex: null,
+      spool_id: null,
+      spool_name: null,
+      remain_percent: null,
     })) ??
     [];
+  const nozzle =
+    row?.nozzle_diameter_mm != null
+      ? uiText("{value1} mm nozzle", { value1: formatNumber(row.nozzle_diameter_mm) })
+      : null;
   const model = printer.model_name || printer.detected_model;
   const Heading = grouped ? "h3" : "h2";
   const artworkUrl = printerArtwork(artworkPreference === "model" ? model : null).imageUrl;
@@ -720,9 +830,9 @@ function FleetPrinterCard({
               <PrinterCardArtwork key={artworkUrl} url={artworkUrl} model={model} />
             )}
             <div className="grid min-w-0 flex-1 grid-cols-1 content-start gap-3 px-4 py-4 text-xs">
-              <div className="flex min-w-0 items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <Heading className="truncate text-lg font-semibold leading-tight tracking-tight">
+              <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-2">
+                <div className="min-w-0 grow basis-40">
+                  <Heading className="wrap-anywhere text-lg font-semibold leading-tight tracking-tight">
                     <Link
                       href={`/printers/${printer.id}`}
                       title={printer.name}
@@ -735,21 +845,33 @@ function FleetPrinterCard({
                       />
                     </Link>
                   </Heading>
-                  <p className="mt-1 truncate text-xs text-muted-foreground">
+                  <p className="mt-1 wrap-anywhere text-xs text-muted-foreground">
                     {providerLabel(printer)}
                     {printer.capabilities.support_level === "beta" ? ` · ${uiText("Beta")}` : ""}
                     {!grouped && printer.group ? ` · ${printer.group}` : ""}
                   </p>
                 </div>
-                <div className="shrink-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  {onCamera && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      className="relative z-20"
+                      aria-label={uiText("View camera for {value1}", { value1: printer.name })}
+                      onClick={onCamera}
+                    >
+                      <Camera className="size-4" aria-hidden />
+                      {uiText("Camera")}
+                    </Button>
+                  )}
                   <PrinterStatusBadge status={status} />
                 </div>
               </div>
               <div className="@container/printer-details">
-                <div className="flex flex-col gap-3 @min-[16rem]/printer-details:flex-row @min-[16rem]/printer-details:items-start">
+                <div className="flex flex-col gap-3 @min-[18rem]/printer-details:flex-row @min-[18rem]/printer-details:items-start">
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex min-h-5 items-center justify-between gap-2">
-                      <span className="truncate text-muted-foreground">
+                      <span className="min-w-0 wrap-anywhere text-muted-foreground">
                         {uiText("Current job")}
                       </span>
                       {progress !== null && (
@@ -759,7 +881,7 @@ function FleetPrinterCard({
                       )}
                     </div>
                     <p
-                      className="truncate text-sm font-semibold"
+                      className="min-h-[2lh] line-clamp-2 wrap-anywhere text-sm font-semibold"
                       title={row?.current_job_name ?? undefined}
                     >
                       {row?.current_job_name ??
@@ -797,37 +919,19 @@ function FleetPrinterCard({
               )}
             </div>
           </div>
-          {row && (row.nozzle_diameter_mm !== null || loadedSlots.length > 0) && (
-            <div className="flex min-w-0 flex-wrap items-center gap-2 border-t border-border px-4 py-2.5">
-              {row.nozzle_diameter_mm !== null && (
-                <span className="font-mono text-2xs text-muted-foreground">
-                  {uiText("{value1} mm nozzle", { value1: formatNumber(row.nozzle_diameter_mm) })}
-                </span>
+          {row && (row.nozzle_diameter_mm !== null || loadedSlots.length > 0 || row.power) && (
+            <div className="space-y-2.5 border-t border-border px-4 py-3">
+              {loadedSlots.length > 0 ? (
+                <FleetFeeds
+                  printerId={printer.id}
+                  slots={loadedSlots}
+                  levels={levels}
+                  detail={nozzle}
+                />
+              ) : (
+                nozzle && <p className="font-mono text-2xs text-muted-foreground">{nozzle}</p>
               )}
-              {loadedSlots.map((slot) => {
-                const color =
-                  slot.color_hex && /^#[0-9a-f]{6}$/i.test(slot.color_hex)
-                    ? slot.color_hex
-                    : undefined;
-                return (
-                  <span
-                    key={slot.slot_key}
-                    title={color}
-                    className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-md border border-border px-1.5 py-0.5 text-2xs"
-                  >
-                    {color && (
-                      <span
-                        className="size-2.5 shrink-0 rounded-md border border-input"
-                        style={{ backgroundColor: color }}
-                      />
-                    )}
-                    {slot.material_type && (
-                      <span className="font-medium">{slot.material_type}</span>
-                    )}
-                    <span className="min-w-0 break-words text-muted-foreground">{slot.label}</span>
-                  </span>
-                );
-              })}
+              {row.power && <FleetPower power={row.power} />}
             </div>
           )}
         </article>
@@ -900,11 +1004,11 @@ function FleetTelemetryReadings({ telemetry }: { telemetry: FleetPrinterTelemetr
   if (readings.every(({ value }) => value == null)) return null;
 
   return (
-    <dl className="grid min-w-0 gap-y-1 border-s border-border ps-2 @min-[16rem]/printer-details:w-36 @min-[16rem]/printer-details:shrink-0">
+    <dl className="grid min-w-0 gap-y-1 border-border @min-[18rem]/printer-details:w-36 @min-[18rem]/printer-details:shrink-0 @min-[18rem]/printer-details:border-s @min-[18rem]/printer-details:ps-2">
       {readings.map(({ label, value, unit }) =>
         value == null ? null : (
           <div key={label} className="flex items-baseline justify-between gap-1.5">
-            <dt className="min-w-0 truncate text-muted-foreground" title={label}>
+            <dt className="min-w-0 wrap-anywhere text-muted-foreground">
               {unit === "%" && (
                 <Fan
                   aria-hidden="true"

@@ -10,6 +10,7 @@ import { execFile } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
+import type { JobAccepted } from "@/types";
 import { settleLibraryRead } from "../e2e/_library";
 
 /** Default visual review state: the main navigation leaves room for the page. */
@@ -385,8 +386,16 @@ export function modelCard(page: Page, name: string) {
 
 /** Open the full Model page through the Library inspector's explicit link. */
 export async function openModelPage(page: Page, name: string): Promise<void> {
-  await modelCard(page, name).click();
-  await page.locator("#model-drawer").getByRole("link", { name: "Open page", exact: true }).click();
+  const openPage = page
+    .locator("#model-drawer")
+    .getByRole("link", { name: "Open page", exact: true });
+  // A Library read that lands with the click replaces the inspector's scope,
+  // so the drawer can stay closed. Choose the card again until it opens.
+  await expect(async () => {
+    if (!(await openPage.isVisible())) await modelCard(page, name).click();
+    await expect(openPage).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 15_000 });
+  await openPage.click();
   await expect(page).toHaveURL(/\/models\/\d+(?:\?|$)/);
 }
 
@@ -462,7 +471,7 @@ export async function ingestModelFixture(
   name: string,
   artifact: "stl" | "gcode",
   options: { tag?: string; collection?: string } = {},
-): Promise<void> {
+): Promise<JobAccepted> {
   const isMesh = artifact === "stl";
   const multipart: IngestFixtureMultipart = {
     file: {
@@ -478,6 +487,7 @@ export async function ingestModelFixture(
     multipart,
   });
   await completedJob(page, accepted);
+  return accepted.json();
 }
 
 export async function selectUploadCollection(page: Page, dialog: Locator, collection: string) {

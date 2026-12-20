@@ -1,6 +1,7 @@
 "use client";
 
 import { uiText } from "@/lib/locale";
+import { ViewerGestures } from "@/components/viewer-gestures";
 import { useUiLocale } from "@/lib/i18n";
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -37,7 +38,14 @@ import {
   VIEWER_POLE_MARGIN,
 } from "@/lib/thumbnail-camera";
 import { useViewerReadiness } from "@/lib/use-viewer-readiness";
-import { useStlPreview, stlPreviewMessage, type StlPreviewFailure } from "@/lib/use-stl-preview";
+import { useSceneColors } from "@/lib/theme-tokens";
+import {
+  useStlPreview,
+  stlPreviewMessage,
+  type StlPreview,
+  type StlPreviewFailure,
+} from "@/lib/use-stl-preview";
+import { useViewerMesh } from "@/lib/use-viewer-mesh";
 import type { PlateRegion } from "@/types";
 import type { PreviewLook } from "@/types/config";
 import { useQuery } from "@tanstack/react-query";
@@ -69,6 +77,9 @@ export interface STLPreviewFeedback {
 
 export interface STLViewerProps {
   url: string;
+  /** The compact mesh a read names once derived; the viewer reads it instead
+   * of `url`, and falls back to `url` when it cannot. */
+  meshUrl?: string | null;
   modelId?: number;
   previewFetcher?: NonNullable<Parameters<typeof useStlPreview>[2]>;
   onControlsReady?: (api: STLViewerControls) => void;
@@ -127,6 +138,7 @@ function Mesh({
   overlay?: boolean;
 }) {
   useUiLocale();
+  const sceneColors = useSceneColors();
   const meshRef = useRef<THREE.Mesh>(null);
   const filamentColor = useMemo(() => {
     if (!color) return undefined;
@@ -176,7 +188,7 @@ function Mesh({
     <mesh ref={meshRef} geometry={geometry} onAfterRender={onRendered}>
       {overlay ? (
         <meshStandardMaterial
-          color="#497bbd"
+          color={sceneColors.overlay}
           roughness={0.45}
           metalness={0.1}
           wireframe={displayMode === "wireframe"}
@@ -232,6 +244,7 @@ function Scene({
 }: Required<
   Omit<
     STLViewerProps,
+    | "meshUrl"
     | "modelId"
     | "previewFetcher"
     | "onControlsReady"
@@ -259,6 +272,7 @@ function Scene({
     rememberPose: (pose: CameraPose) => void;
   }) {
   useUiLocale();
+  const sceneColors = useSceneColors();
   const orbitRef = useRef<OrbitControlsImpl>(null);
   const interactionStart = useRef<THREE.Quaternion | null>(null);
   const syncing = useRef(false);
@@ -475,10 +489,10 @@ function Scene({
     <>
       <PerspectiveCamera ref={cameraRef} makeDefault position={DEFAULT_CAMERA_POSITION} />
       <ambientLight intensity={0.5} />
-      <hemisphereLight args={["#eef3ff", "#7d8798", 0.65]} />
+      <hemisphereLight args={[sceneColors.lightSky, sceneColors.lightGround, 0.65]} />
       <directionalLight position={[8, 12, 6]} intensity={1.2} castShadow />
       <directionalLight position={[-6, 3, -8]} intensity={0.5} />
-      <directionalLight position={[0, -8, 0]} intensity={0.15} color="#8899bb" />
+      <directionalLight position={[0, -8, 0]} intensity={0.15} color={sceneColors.lightGround} />
       <>
         <Mesh
           key={url}
@@ -503,7 +517,10 @@ function Scene({
         )}
       </>
       {showGrid && (
-        <gridHelper args={[gridSize, 26, "#94a3b8", "#475569"]} position={[0, floorY, 0]} />
+        <gridHelper
+          args={[gridSize, 26, sceneColors.gridMajor, sceneColors.grid]}
+          position={[0, floorY, 0]}
+        />
       )}
       <OrbitControls
         ref={orbitRef}
@@ -695,6 +712,7 @@ function isPreviewRequestError(error: ApiError) {
 
 export function STLViewer({
   url,
+  meshUrl = null,
   modelId,
   previewFetcher,
   onControlsReady,
@@ -724,13 +742,42 @@ export function STLViewer({
   // Tracking *which* url has loaded, rather than a bare boolean, makes the url
   // swap reset the overlay during render instead of through a reset effect.
   const previewPreferences = usePreviewPreferences();
-  const preview = useStlPreview(url, modelId, previewFetcher);
+  // A mesh derived while the STL is on screen waits for the next visit: the
+  // read refreshes when it is published, and the view must not reload then.
+  const [source, setSource] = useState({ url, meshUrl });
+  if (source.url !== url) setSource({ url, meshUrl });
+  const compact = useViewerMesh(source.url === url ? source.meshUrl : meshUrl, previewFetcher);
+  const stlPreview = useStlPreview(
+    compact.mesh.state === "absent" ? url : null,
+    modelId,
+    previewFetcher,
+  );
+  const preview: StlPreview =
+    compact.mesh.state === "absent"
+      ? stlPreview
+      : compact.mesh.state === "ready"
+        ? { state: "ready", url: compact.mesh.url }
+        : { state: "pending" };
   const { loaded: meshLoaded, setLoaded: setMeshLoaded } = useViewerReadiness(
     (preview.state === "ready" ? preview.url : url) + ":" + previewPreferences.meshRenderer,
   );
   const overlayPreview = useStlPreview(overlay?.url ?? null, undefined, previewFetcher);
-  const parsed = useParsedStl(preview.state === "ready" ? preview.url : null);
-  const parsedOverlay = useParsedStl(overlayPreview.state === "ready" ? overlayPreview.url : null);
+  const parsed = useParsedStl(
+    preview.state === "ready"
+      ? { url: preview.url, format: compact.mesh.state === "ready" ? "viewer-mesh" : "stl" }
+      : null,
+  );
+  const parsedOverlay = useParsedStl(
+    overlayPreview.state === "ready" ? { url: overlayPreview.url, format: "stl" } : null,
+  );
+  // Compact bytes that do not decode are the server's mistake, not the
+  // Artifact's: read the STL instead of reporting the file unreadable.
+  const compactUnreadable = compact.mesh.state === "ready" && parsed.state === "failed";
+  const { abandon } = compact;
+  useEffect(() => {
+    if (compactUnreadable) abandon();
+  }, [compactUnreadable, abandon]);
+  const parseFailed = parsed.state === "failed" && !compactUnreadable;
   const shownGeometry = usePlateGeometry(parsed, plate);
   const dimensions = useMemo(() => geometryDimensions(shownGeometry), [shownGeometry]);
   const dimensionsCallback = useRef(onGeometryDimensions);
@@ -749,7 +796,7 @@ export function STLViewer({
   const primaryFailure =
     preview.state === "failed" && !isPreviewRequestError(preview.error)
       ? preview.reason
-      : parsed.state === "failed"
+      : parseFailed
         ? "invalid_source"
         : null;
   useEffect(() => {
@@ -776,7 +823,7 @@ export function STLViewer({
         />
       </div>
     );
-  if (parsed.state === "failed" || (overlay !== undefined && parsedOverlay.state === "failed"))
+  if (parseFailed || (overlay !== undefined && parsedOverlay.state === "failed"))
     return (
       <div className="w-full min-w-0 px-4">
         <ReadFailure
@@ -813,7 +860,7 @@ export function STLViewer({
     );
 
   return (
-    <div className="relative h-full w-full touch-none overscroll-contain">
+    <div className="relative h-full w-full">
       <MeshCanvas
         key={`${preview.url}:${previewPreferences.meshRenderer}`}
         url={preview.url}
@@ -838,6 +885,7 @@ export function STLViewer({
             : undefined
         }
       />
+      {meshLoaded && <ViewerGestures />}
       {/* Keep a loading indicator until the mounted scene has fitted the mesh. */}
       {!meshLoaded && (
         <div

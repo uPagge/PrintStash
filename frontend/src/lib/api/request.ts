@@ -1,4 +1,5 @@
 import { emitUnauthorized, getStoredToken } from "@/lib/auth";
+import { getUser } from "@/lib/auth-store";
 import { ApiError } from "@/lib/errors";
 import {
   getSessionVersion,
@@ -47,24 +48,41 @@ interface RequestContext extends ResponseContext {
 }
 
 /** A content-versioned artifact URL (`?v=<digest>`): its bytes never change. */
-function isVersionedArtifact(path: string): boolean {
+function isVersioned(path: string): boolean {
   return /[?&]v=[^&]/.test(path);
 }
 
-/** Revalidate artifact bytes (versioned ones may come from the HTTP cache);
- * failed cross-origin delivery retries with the same credentials. */
+/**
+ * The URL a versioned artifact is cached under for the signed-in account, or
+ * null when it is unversioned or no account is known.
+ *
+ * The browser HTTP cache is keyed by URL, and the server keeps a versioned
+ * thumbnail for a day without revalidation only when `account` names the
+ * session's user. Scoping the URL keeps the next account on a shared browser
+ * from reusing these bytes without asking the server, which replaced
+ * Clear-Site-Data at sign-in and sign-out (#802). Every way a thumbnail is
+ * requested (`<img src>` and fetch) must use the same URL to share the cache.
+ */
+export function accountCachePath(path: string): string | null {
+  if (!isVersioned(path)) return null;
+  const account = getUser()?.id;
+  return account === undefined ? null : `${path}&account=${account}`;
+}
+
+/** Revalidate artifact bytes (account-scoped versioned ones may come from the
+ * HTTP cache); failed cross-origin delivery retries with the same credentials. */
 async function fetchArtifact(
-  path: string,
+  requested: string,
   session: RequestContext,
   delivery: { headers: Record<string, string>; credentials?: RequestCredentials } = {
     headers: authHeaders(),
   },
 ): Promise<Response> {
+  const cached = accountCachePath(requested);
+  const path = cached ?? requested;
   const options: RequestInit = {
     ...delivery,
-    // The server marks the current versioned thumbnail immutable; sign-in and
-    // sign-out clear the browser cache, so it never outlives the account.
-    cache: isVersionedArtifact(path) ? "default" : "no-cache",
+    cache: cached === null ? "no-cache" : "default",
     signal: session.signal,
   };
   const proxy = async () => {
@@ -130,6 +148,23 @@ export async function getDerivedBlob(path: string, signal?: AbortSignal): Promis
   return withApiSession(
     async (session) => consumeDerivedBlob(await fetchArtifact(path, session), session),
     signal,
+  );
+}
+
+/** A JSON answer that waits on a derivative: its body once ready, or 202 meanwhile. */
+export type DerivedJson<T> = { ready: true; value: T } | { ready: false };
+
+export function getDerivedJson<T>(path: string, signal?: AbortSignal): Promise<DerivedJson<T>> {
+  return requestApi<DerivedJson<T>>(
+    path,
+    { signal, cache: "no-store" },
+    async (response, session) => {
+      await expectOk(response, session);
+      if (response.status === 202) return { ready: false };
+      const value: T = await response.json();
+      session.assertCurrent();
+      return { ready: true, value };
+    },
   );
 }
 
@@ -308,19 +343,25 @@ export async function downloadAuthenticatedFile(path: string, filename?: string)
     await expectOk(res, session);
     const blob = await res.blob();
     session.assertCurrent();
-    const resolvedFilename =
+    saveBlob(
+      blob,
       sanitizeDownloadFilename(filename) ??
-      parseContentDispositionFilename(res.headers.get("content-disposition")) ??
-      SAFE_DOWNLOAD_FALLBACK;
-    const objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = resolvedFilename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objectUrl);
+        parseContentDispositionFilename(res.headers.get("content-disposition")) ??
+        SAFE_DOWNLOAD_FALLBACK,
+    );
   });
+}
+
+/** Hand fetched bytes to the browser as a download named `filename`. */
+export function saveBlob(blob: Blob, filename: string): void {
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objectUrl;
+  a.download = sanitizeDownloadFilename(filename) ?? SAFE_DOWNLOAD_FALLBACK;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objectUrl);
 }
 
 export function getWsUrl(path: string): string {
@@ -378,7 +419,12 @@ async function parseError(res: Response, context?: ResponseContext): Promise<Api
   });
   context?.assertCurrent();
   if (!context && res.status === 401) emitUnauthorized();
-  return new ApiError(res.status, errorCode(res.status, text), text);
+  return new ApiError(
+    res.status,
+    errorCode(res.status, text),
+    text,
+    res.headers.get("X-Request-ID"),
+  );
 }
 
 export async function handleResponse<T>(res: Response, context?: ResponseContext): Promise<T> {

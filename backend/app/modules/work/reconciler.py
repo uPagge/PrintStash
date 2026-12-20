@@ -69,6 +69,7 @@ from .contracts import (
     WorkPriority,
 )
 from .jobs import TERMINAL_STATES, ActiveJobExists, active_job_predicate, jobs
+from .sources import ScheduleSource
 from .submission import (
     execution_id,
     hand_over,
@@ -258,9 +259,10 @@ def _repair(definition: JobDefinition, *, now: datetime, result: PassResult) -> 
             [
                 case((col(Job.state) != JobState.RUNNING, 0), else_=1),
                 col(Job.updated_at),
+                col(Job.id),
             ]
             if refused is not None
-            else [col(Job.updated_at)]
+            else [col(Job.updated_at), col(Job.id)]
         )
         rows = list(
             session.exec(
@@ -712,6 +714,11 @@ def _discover(definition: JobDefinition, *, now: datetime, result: PassResult) -
             limit = min(settings.jobs_reconcile_batch, _headroom(definition))
             if limit <= 0:
                 result.count(PassNote.LANE_FULL)
+                # A Job of this definition wakes it on completion. Other
+                # definitions' Jobs wake only themselves, so a lane they fill
+                # would leave this source to the tick, minutes later.
+                if not jobs.any_active(session, (definition.name,)):
+                    result.paced = True
                 return
             items = source.pending(session, now=now, limit=limit)
         finished = (
@@ -908,7 +915,9 @@ def _record_occurrence(session: Session, source: JobKind, occurrence: datetime) 
     session.add(cursor)
 
 
-def _claim(source: JobKind, holder: str, *, now: datetime) -> bool:
+def _claim(
+    source: JobKind, holder: str, *, now: datetime, scheduled: bool = False
+) -> bool:
     ttl = timedelta(seconds=max(settings.fence_ttl_seconds, 60))
     with get_session_factory().scoped_session() as session:
         if session.get(ReconcileCursor, source) is None:
@@ -933,9 +942,24 @@ def _claim(source: JobKind, holder: str, *, now: datetime) -> bool:
             ),
         )
         if not claimed:
+            if scheduled:
+                # Delayed alarms carry no dirty stamp until they fire. The
+                # owner may already have looked just before this occurrence
+                # became due. Make its release repeat discovery in that case.
+                session.execute(
+                    update(ReconcileCursor)
+                    .where(
+                        col(ReconcileCursor.source) == source,
+                        or_(
+                            col(ReconcileCursor.nudged_at).is_(None),
+                            col(ReconcileCursor.nudged_at) < now,
+                        ),
+                    )
+                    .values(nudged_at=now)
+                )
             # This queued execution has reached the owner and lost single-flight.
             # Its marker must stop covering later nudges once it returns. Keep
-            # newer queued stamps, the live holder and the dirty nudge unchanged.
+            # newer queued stamps and the live holder unchanged.
             session.execute(
                 update(ReconcileCursor)
                 .where(
@@ -1009,7 +1033,9 @@ def run_pass(source: JobKind, *, holder: str | None = None) -> PassResult:
     total = PassResult()
     started_clock = time.monotonic()
     now = utcnow()
-    if not _claim(source, holder, now=now):
+    if not _claim(
+        source, holder, now=now, scheduled=isinstance(definition.source, ScheduleSource)
+    ):
         total.count(PassNote.CLAIMED_ELSEWHERE)
         return total
     try:
@@ -1083,7 +1109,11 @@ def _schedule_next(definition: JobDefinition, *, also: datetime | None = None) -
         return
     delay = (ensure_utc(due) - now).total_seconds()
     if 0 < delay <= settings.jobs_reconcile_interval_seconds:
-        nudge(definition.name, delay=delay)
+        # The source can wait for storage while it looks up the alarm.
+        # Enqueue a relative delay only for the time that is still left.
+        now = utcnow()
+        remaining = (ensure_utc(due) - now).total_seconds()
+        nudge(definition.name, now=now, delay=remaining if remaining > 0 else None)
 
 
 def execute_pass(source: JobKind, runner: StepRunner) -> None:

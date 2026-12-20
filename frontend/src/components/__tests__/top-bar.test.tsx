@@ -13,6 +13,7 @@ import { aCollection, aModel } from "@/test-support/factories";
 import { collectionTreeRoutes } from "@/test-support/collection-tree";
 import { json, memberSession, renderApp, type RenderAppOptions } from "@/test-support/render";
 import { searchStatus } from "@/test-support/search";
+import { clearCompletedTasks, createTask } from "@/lib/task-center";
 import { usePathname, useSearchParams } from "@/lib/navigation";
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -22,6 +23,7 @@ function session(overrides: Partial<AuthState> = {}): AuthState {
     user: { id: 1, username: "admin", email: null, is_superuser: true },
     loading: false,
     login: async () => {},
+    establishVerifiedSession: () => {},
     logout: async () => {},
     refresh: async () => {},
     ...overrides,
@@ -71,6 +73,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearCompletedTasks();
   vi.unstubAllGlobals();
 });
 
@@ -153,7 +156,7 @@ describe("TopBar", () => {
       });
 
       const target = new URL(
-        screen.getByRole("link", { name: "Back" }).getAttribute("href") ?? "",
+        screen.getByRole("link", { name: "Back to Library" }).getAttribute("href") ?? "",
         "http://test",
       );
       expect(target.searchParams.get("c")).toBe("parts/brackets");
@@ -167,7 +170,7 @@ describe("TopBar", () => {
       });
 
       const target = new URL(
-        screen.getByRole("link", { name: "Back" }).getAttribute("href") ?? "",
+        screen.getByRole("link", { name: "Back to Library" }).getAttribute("href") ?? "",
         "http://test",
       );
       expect(target.searchParams.get("c")).toBe("parts");
@@ -283,9 +286,9 @@ describe("TopBar", () => {
     });
 
     it("returns to the collection the user was last in", () => {
-      localStorage.setItem("printstash.last.collection", "Calibration/Boats");
+      localStorage.setItem("printstash.last.collection.1", "Calibration/Boats");
 
-      renderTopBar({ at: "/settings" });
+      renderTopBar({ at: "/settings", auth: session({ verified: true }) });
 
       expect(
         within(screen.getByRole("navigation", { name: "Breadcrumbs" })).getByRole("link", {
@@ -317,6 +320,70 @@ describe("TopBar", () => {
 
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       outside.remove();
+    });
+
+    it("discards staged input through its confirmation without closing the task list", async () => {
+      const user = userEvent.setup();
+      const discards: string[] = [];
+      createTask({
+        title: "Prepare PrintData.zip",
+        status: "completed",
+        jobId: "job-1",
+        staging: {
+          retained_bytes: 1024,
+          lease_count: 1,
+          earliest_expiry: "2026-12-10T21:48:00Z",
+          discard_available: true,
+        },
+      });
+      renderTopBar({
+        routes: {
+          "POST /api/v1/jobs/job-1/discard-staging": () => {
+            discards.push("job-1");
+            return new Response(null, { status: 204 });
+          },
+        },
+      });
+
+      await user.click(screen.getByRole("button", { name: "Notifications" }));
+      await user.click(screen.getByRole("button", { name: "Discard staged input" }));
+      const confirm = await screen.findByRole("dialog", { name: "Discard staged input?" });
+      expect(screen.getByRole("dialog", { name: "Notifications" })).not.toHaveAttribute("inert");
+      await user.click(within(confirm).getByRole("button", { name: "Discard staged input" }));
+      expect(screen.getByRole("dialog", { name: "Notifications" })).not.toHaveAttribute("inert");
+
+      await waitFor(() => expect(discards).toEqual(["job-1"]));
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Discard staged input?" })).toBeNull(),
+      );
+      const tray = screen.getByRole("dialog", { name: "Notifications" });
+      expect(within(tray).queryByText(/Retained input/)).toBeNull();
+    });
+
+    it("keeps the task list open when Escape dismisses a confirmation opened from it", async () => {
+      const user = userEvent.setup();
+      createTask({
+        title: "Prepare PrintData.zip",
+        status: "completed",
+        jobId: "job-1",
+        staging: {
+          retained_bytes: 1024,
+          lease_count: 1,
+          earliest_expiry: "2026-12-10T21:48:00Z",
+          discard_available: true,
+        },
+      });
+      renderTopBar();
+
+      await user.click(screen.getByRole("button", { name: "Notifications" }));
+      await user.click(screen.getByRole("button", { name: "Discard staged input" }));
+      await screen.findByRole("dialog", { name: "Discard staged input?" });
+      await user.keyboard("{Escape}");
+
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Discard staged input?" })).toBeNull(),
+      );
+      expect(screen.getByRole("dialog", { name: "Notifications" })).toBeInTheDocument();
     });
   });
 });

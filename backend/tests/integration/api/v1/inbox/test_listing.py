@@ -14,6 +14,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
+from app.core.time import utcnow
 from app.db.models import InboxItemResult, InboxItemResultState, InboxItemState
 from tests.factories import build_file, build_model
 
@@ -37,6 +38,19 @@ class TestListItems:
             "selected_ids": [],
             "schema_version": 1,
         }
+
+    def test_marks_a_damaged_item_while_listing_the_rest(
+        self, client, make_user, make_inbox_item, headers_for
+    ) -> None:
+        owner = make_user()
+        healthy = make_inbox_item(owner)
+        damaged = make_inbox_item(owner, manifest_json="{damaged")
+
+        response = client.get("/api/v1/inbox", headers=headers_for(owner))
+
+        assert response.status_code == 200, response.text
+        flags = {row["id"]: row["data_unreadable"] for row in response.json()}
+        assert flags == {healthy.id: False, damaged.id: True}
 
     def test_lists_the_callers_own_items(
         self, client: TestClient, make_user, headers_for, make_item
@@ -174,3 +188,50 @@ class TestGetItem:
         row = make_item(make_user("get-anon-owner"))
 
         assert client.get(f"/api/v1/inbox/{row.id}").status_code == 401
+
+
+class TestInboxAttention:
+    def test_attention_hides_another_accounts_pending_import(
+        self, client, make_user, make_inbox_item, headers_for
+    ) -> None:
+        owner = make_user()
+        mine = make_inbox_item(owner, state=InboxItemState.REVIEW, display_title="Mine")
+        make_inbox_item(
+            make_user(), state=InboxItemState.FAILED, display_title="Private"
+        )
+
+        response = client.get("/api/v1/inbox/attention", headers=headers_for(owner))
+
+        assert response.status_code == 200
+        assert [row["id"] for row in response.json()] == [mine.id]
+        assert "Private" not in response.text
+
+    def test_attention_returns_bounded_latest_decisions(
+        self, client, make_user, make_inbox_item, auth_headers
+    ) -> None:
+        owner = make_user()
+        tied = utcnow()
+        items = [
+            make_inbox_item(owner, state=InboxItemState.REVIEW, updated_at=tied)
+            for _ in range(7)
+        ]
+        last = make_inbox_item(
+            make_user(), state=InboxItemState.FAILED, updated_at=tied
+        )
+        for state in {
+            InboxItemState.CAPTURED,
+            InboxItemState.COMPLETED,
+            InboxItemState.DISMISSED,
+        }:
+            make_inbox_item(owner, state=state, updated_at=tied)
+
+        response = client.get("/api/v1/inbox/attention", headers=auth_headers)
+
+        assert response.status_code == 200
+        rows = response.json()
+        assert [row["id"] for row in rows] == [
+            last.id,
+            *(item.id for item in reversed(items[-5:])),
+        ]
+        assert set(rows[0]) == {"id", "display_title", "state", "updated_at"}
+        assert rows[0]["state"] == "failed"

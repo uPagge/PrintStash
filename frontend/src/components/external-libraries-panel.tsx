@@ -14,6 +14,7 @@ import {
 } from "@/components/settings-card";
 import { Switch } from "@/components/ui/switch";
 import { describeSourceLocation } from "@/lib/library-source-location";
+import { ARCHIVE_SKIP_REASONS, isArchiveSkipReason } from "@/lib/archive-skip-reasons";
 import {
   REMOTE_STORAGE_KINDS,
   isLibrarySourceKind,
@@ -21,7 +22,7 @@ import {
 } from "@/lib/storage-transports";
 import { Link } from "@/lib/link";
 import { currentLocale } from "@/lib/locale";
-import { uiText } from "@/lib/locale";
+import { uiMessage, uiText, type MessageDescriptor } from "@/lib/locale";
 import { useUiLocale } from "@/lib/i18n";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Plus, RefreshCw } from "lucide-react";
@@ -43,7 +44,7 @@ import { onAuthChange } from "@/lib/auth-store";
 import { captureEditingBase } from "@/lib/api/editing";
 import type { VaultConfigRead } from "@/types";
 import { getSessionVersion } from "@/lib/session-transport";
-import { parseApiError, userMessage } from "@/lib/errors";
+import { parseApiError, userMessage, type ApiError } from "@/lib/errors";
 import { useI18n } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -53,6 +54,7 @@ import type {
   ExternalLibrary,
   ExternalLibraryCollectionMode,
   ExternalLibraryCreate,
+  ExternalLibraryScanSummary,
   ExternalLibraryWatchMode,
   LibrarySourceKind,
 } from "@/types";
@@ -300,6 +302,45 @@ function ScheduleControl({
   );
 }
 
+/** What an indexing scan could not open inside the source's archives. */
+function ArchiveSkips({ summary }: { summary: ExternalLibraryScanSummary }) {
+  const counts = Object.entries(summary.archive_skips ?? {}).filter(([, count]) => count > 0);
+  if (counts.length === 0) return null;
+  const total = counts.reduce((sum, [, count]) => sum + count, 0);
+  const sample = summary.archive_skip_sample ?? [];
+  return (
+    <SettingsNotice
+      tone="info"
+      role="status"
+      className="mt-2"
+      title={uiText("{value1} parts of archives were not indexed", { value1: String(total) })}
+    >
+      <p>
+        {counts
+          .map(([reason, count]) =>
+            uiText("{value1}: {value2}", {
+              value1: isArchiveSkipReason(reason) ? uiText(ARCHIVE_SKIP_REASONS[reason]) : reason,
+              value2: String(count),
+            }),
+          )
+          .join(" · ")}
+      </p>
+      {sample.length > 0 && (
+        <ul className="mt-1 font-mono">
+          {sample.map((line) => (
+            <li key={line} className="truncate">
+              {line}
+            </li>
+          ))}
+          {total > sample.length && (
+            <li>{uiText("and {value1} more", { value1: String(total - sample.length) })}</li>
+          )}
+        </ul>
+      )}
+    </SettingsNotice>
+  );
+}
+
 function formatDate(value: string | null | undefined): string {
   if (!value) return uiText("Never");
   return new Intl.DateTimeFormat(currentLocale(), {
@@ -430,7 +471,7 @@ function AdminLibrarySourcesPanel({
   }
   // Add-library draft.
   const [name, setName] = useState("");
-  const [createError, setCreateError] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<MessageDescriptor | ApiError | null>(null);
   const [rootPath, setRootPath] = useState(initialRootPath);
   const [sourceKind, setSourceKind] = useState<LibrarySourceKind>("mounted");
   const [connectionId, setConnectionId] = useState<number | "">("");
@@ -509,10 +550,10 @@ function AdminLibrarySourcesPanel({
     if (!name.trim() || (sourceKind === "mounted" ? !rootPath.trim() : connectionId === "")) {
       setCreateError(
         !name.trim()
-          ? uiText("Enter a name for this source.")
+          ? uiMessage("Enter a name for this source.")
           : sourceKind === "mounted"
-            ? uiText("Enter the folder path to scan.")
-            : uiText("Choose a compatible remote connection."),
+            ? uiMessage("Enter the folder path to scan.")
+            : uiMessage("Choose a compatible remote connection."),
       );
       return;
     }
@@ -558,7 +599,7 @@ function AdminLibrarySourcesPanel({
       }
       toast.success(uiText("Library source added."));
     } catch (error) {
-      if (current(session)) setCreateError(userMessage(error));
+      if (current(session)) setCreateError(parseApiError(error));
     }
   }
   async function handleScan(lib: ExternalLibrary) {
@@ -569,7 +610,7 @@ function AdminLibrarySourcesPanel({
         session,
         kind: "scan",
         id: lib.id,
-        title: uiText("Scan {value1}", { value1: lib.name }),
+        title: uiMessage("Scan {value1}", { value1: lib.name }),
       });
       if (!current(session)) return;
       const pending = pendingRemovals(lib.id);
@@ -597,7 +638,7 @@ function AdminLibrarySourcesPanel({
         kind: "approve",
         id: target.source.id,
         expected: target.expected,
-        title: uiText("Scan {value1}", { value1: target.source.name }),
+        title: uiMessage("Scan {value1}", { value1: target.source.name }),
       });
       if (!current(target.session)) return;
       setApproveTarget((previous) => (previous === target ? null : previous));
@@ -958,7 +999,11 @@ function AdminLibrarySourcesPanel({
                             lib.collection_mode === "mirror"
                               ? uiText("Mirrors subfolders → collections")
                               : uiText("Single collection"),
-                            lib.archive_mode === "list" ? uiText("Lists archives") : null,
+                            lib.archive_mode === "list"
+                              ? uiText("Lists archives")
+                              : lib.archive_mode === "index"
+                                ? uiText("Indexes archives")
+                                : null,
                             describeSchedule(lib.scan_schedule),
                             watchStatus(lib),
                             uiText("Last scan {date}", { date: formatDate(lib.last_scanned_at) }),
@@ -990,6 +1035,8 @@ function AdminLibrarySourcesPanel({
                                 : ""}
                             </p>
                           )}
+                        {(lib.last_scan_status === "ok" || lib.last_scan_status === "partial") &&
+                          s && <ArchiveSkips summary={s} />}
                         {lib.last_scan_status === "error" && pending === null && (
                           <p className="text-xs text-destructive">
                             {s?.error || uiText("Last scan failed")}
@@ -1278,7 +1325,9 @@ function AdminLibrarySourcesPanel({
               >
                 {createError && (
                   <p role="alert" className="text-xs text-destructive">
-                    {createError}
+                    {"key" in createError
+                      ? t(createError.key, createError.values)
+                      : userMessage(createError)}
                   </p>
                 )}
                 <div className="grid gap-3 sm:grid-cols-2">

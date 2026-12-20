@@ -212,12 +212,29 @@ class FilePlate(SQLModel, table=True):
     # The slicer leaves a plate unnamed until the user names it.
     name: Optional[str] = Field(default=None, max_length=1024)
     object_count: int
+    project_filament_count: int | None = None
     # The archive member holding the plate's preview, when the slicer saved one.
     image_member: Optional[str] = Field(default=None, max_length=256)
-    min_x: float
-    min_y: float
-    max_x: float
-    max_y: float
+    min_x: float | None = None
+    min_y: float | None = None
+    max_x: float | None = None
+    max_y: float | None = None
+
+
+class FilePlateMaterialRequirement(SQLModel, table=True):
+    """Logical filaments used by this plate's toolpath."""
+
+    __tablename__ = "file_plate_material_requirements"
+
+    plate_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("file_plates.id", ondelete="CASCADE"), primary_key=True
+        )
+    )
+    tool_index: int = Field(primary_key=True)
+    material_type: str | None = Field(default=None, sa_column=Column(Text))
+    color_hex: str | None = Field(default=None, max_length=16)
+    used_g: float | None = None
 
 
 class File(SQLModel, table=True):
@@ -229,6 +246,14 @@ class File(SQLModel, table=True):
         Index("ix_files_model_deleted_type", "model_id", "deleted_at", "file_type"),
         Index("ix_files_uploaded_id", "uploaded_at", "id"),
         Index("ix_files_viewer_requested_id", "viewer_requested_at", "id"),
+        Index(
+            "ix_files_canonical_3mf_requested_id", "canonical_3mf_requested_at", "id"
+        ),
+        Index(
+            "ix_files_project_conversion_requested_id",
+            "project_conversion_requested_at",
+            "id",
+        ),
         Index(
             "uq_files_live_recommended_gcode_text",
             "model_id",
@@ -297,6 +322,10 @@ class File(SQLModel, table=True):
     thumbnail_path: Optional[str] = Field(default=None, max_length=2048)
     # Durable demand: scans never convert unopened mesh previews.
     viewer_requested_at: Optional[NaiveDatetime] = Field(default=None, index=True)
+    # Durable demand for the canonical 3MF download; never derived unasked.
+    canonical_3mf_requested_at: Optional[NaiveDatetime] = Field(default=None)
+    # Durable demand for the project converted for the other slicer.
+    project_conversion_requested_at: Optional[NaiveDatetime] = Field(default=None)
 
     uploaded_at: NaiveDatetime = Field(default_factory=utcnow, index=True)
     deleted_at: Optional[NaiveDatetime] = Field(default=None, index=True)
@@ -838,6 +867,11 @@ class LibraryRevision(SQLModel, table=True):
         default=0, sa_column=Column(BigInteger, nullable=False, server_default="0")
     )
     revision: int = Field(
+        default=0, sa_column=Column(BigInteger, nullable=False, server_default="0")
+    )
+    # Advanced by derived mesh measurements (library_browse_v5). Only a view
+    # that filters by measured extent depends on it; ``revision`` ignores them.
+    geometry_revision: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False, server_default="0")
     )
 

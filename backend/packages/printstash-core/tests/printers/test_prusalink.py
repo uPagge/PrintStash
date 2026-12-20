@@ -411,6 +411,7 @@ class TestQueryStatus:
                         "filename": "cube.gcode",
                         "message": "",
                         "print_duration": 120,
+                        "run_id": "42",
                     },
                     "virtual_sdcard": {"progress": 0.25},
                     "heater_bed": {"temperature": 59.5, "target": 60},
@@ -445,6 +446,31 @@ class TestNormalizeStatus:
         # `ATTENTION` is the filament-runout state; treating it as anything but
         # an error would leave the job apparently printing with no filament.
         assert status["print_stats"]["state"] == normalized
+
+    @pytest.mark.parametrize(
+        ("job_id", "run_id"),
+        [
+            (42, "42"),
+            (0, "0"),
+            ("17", "17"),
+            (None, None),
+            (True, None),
+            (-1, None),
+            ("x", None),
+        ],
+    )
+    def test_reports_the_job_counter_as_the_run_id(
+        self, job_id: object, run_id: str | None
+    ) -> None:
+        # Both PrusaLink implementations keep this counter in EEPROM: it
+        # survives reboots and changes with every run, so it tells a reprint
+        # of one file from a repeated report of the last run.
+        status = PrusaLinkClient._normalize_status(
+            {"printer": {"state": "PRINTING"}},
+            {"id": job_id, "state": "PRINTING", "file": {"name": "cube.gcode"}},
+        )
+
+        assert status["print_stats"]["run_id"] == run_id
 
     def test_passes_an_unknown_state_through_lower_cased(self) -> None:
         status = PrusaLinkClient._normalize_status(
@@ -995,6 +1021,35 @@ class TestUpload:
 
 class TestStart:
     @pytest.mark.asyncio
+    async def test_calls_the_publication_guard_after_storage_resolution(self) -> None:
+        seen: list[tuple[str, str]] = []
+
+        async def guard() -> None:
+            seen.append(("GUARD", ""))
+
+        await make_client(recording(seen)).start("cube.gcode", before_publish=guard)
+
+        assert seen == [
+            ("GET", "/api/v1/storage"),
+            ("GUARD", ""),
+            ("POST", "/api/v1/files/local/cube.gcode"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_guard_refusal_prevents_the_start_post(self) -> None:
+        seen: list[tuple[str, str]] = []
+        refusal = ProviderError("start refused", code="stock_review_required")
+
+        async def guard() -> None:
+            raise refusal
+
+        with pytest.raises(ProviderError) as raised:
+            await make_client(recording(seen)).start("cube.gcode", before_publish=guard)
+
+        assert raised.value is refusal
+        assert seen == [("GET", "/api/v1/storage")]
+
+    @pytest.mark.asyncio
     async def test_posts_to_the_files_own_url(self) -> None:
         seen: list[tuple[str, str]] = []
 
@@ -1036,7 +1091,7 @@ class TestActiveJobId:
 
         await make_client(recording(seen, **{"/api/v1/job": {"id": 7}})).pause()
 
-        assert ("PUT", "/api/v1/job/7/pause") in seen
+        assert seen == [("GET", "/api/v1/job"), ("PUT", "/api/v1/job/7/pause")]
 
     @pytest.mark.asyncio
     async def test_reads_the_id_from_a_nested_job_response(self) -> None:
@@ -1068,16 +1123,6 @@ class TestActiveJobId:
         # Naming the cause matters: "no active job" is a state the operator
         # understands, where a 404 from a guessed URL is not.
         assert error.value.code == "provider_no_active_job"
-
-
-class TestPause:
-    @pytest.mark.asyncio
-    async def test_puts_to_the_jobs_pause_action(self) -> None:
-        seen: list[tuple[str, str]] = []
-
-        await make_client(recording(seen, **{"/api/v1/job": {"id": 7}})).pause()
-
-        assert ("PUT", "/api/v1/job/7/pause") in seen
 
 
 class TestResume:

@@ -1,5 +1,6 @@
 import type { EditingBase } from "./editing";
 import type { JobProductionCost } from "./production-costing";
+import type { PlannedSpoolWrite } from "./print-spools";
 
 /**
  * One value inside a JSON blob a printer provider owns rather than PrintStash:
@@ -120,6 +121,7 @@ export interface PrinterCapabilities {
   can_send_gcode: boolean;
   can_measure_consumption: boolean;
   can_report_material_state?: boolean;
+  can_import_history: boolean;
   support_level: "stable" | "beta" | string;
   support_notes: string[];
   unsupported_actions: string[];
@@ -149,6 +151,7 @@ export interface PrinterDiagnostics {
     can_list_files: boolean;
     can_send_gcode: boolean;
     can_measure_consumption: boolean;
+    can_import_history: boolean;
   };
   unsupported_actions: string[];
   notes: string[];
@@ -238,7 +241,23 @@ export interface PrinterUpdate {
   cost_profile_id?: number | null;
 }
 
+export interface FeedSelection {
+  filament_index: number;
+  slot_key: string;
+  expected_material: string;
+  expected_color: string;
+  expected_tray_uuid?: string | null;
+}
+
+export interface FeedAssignment extends FeedSelection {
+  spool_replaced: boolean;
+  printer_estimated_usage_pct_points?: number | null;
+}
+
 export interface PrintJobRead {
+  feed_assignment?: FeedAssignment[];
+  hold_reason?: string | null;
+  stock_held?: boolean;
   id: number;
   printer_id: number | null;
   file_id: number;
@@ -334,6 +353,7 @@ export interface PrintJobReproducibilityRead {
 }
 
 export interface SendToPrinter {
+  feed_assignment?: FeedSelection[];
   file_id: number;
   plate_index?: number | null;
   start_print?: boolean;
@@ -341,10 +361,13 @@ export interface SendToPrinter {
   spool_id?: number | null;
   spool_name?: string | null;
   spool_filament_id?: number | null;
+  spool_selection_target?: string;
   compatibility_policy?: CompatibilityPolicy;
+  compatibility_confirmation?: string;
 }
 
 export interface StartPrinterFile {
+  feed_assignment?: FeedSelection[];
   remote_filename: string;
   file_id?: number | null;
 }
@@ -418,6 +441,38 @@ export interface FleetPrinterTelemetry {
   part_fan_speed: number | null;
 }
 
+/** The smart outlet bound to a printer. `watts` is null without a report in the last ten minutes. */
+export interface FleetPrinterPower {
+  connection_name: string;
+  health:
+    | "draft"
+    | "checking"
+    | "connected"
+    | "delayed"
+    | "no_data"
+    | "unauthorized"
+    | "review"
+    | "paused"
+    | "retired";
+  watts: number | null;
+  observed_at: string | null;
+}
+
+export interface FleetSpoolLevel {
+  printer_id: number;
+  slot_key: string;
+  spool_id: number;
+  remaining_weight: number | null;
+  used_weight: number | null;
+}
+
+/** Spoolman amounts for the spools loaded in the caller's printers. */
+export interface FleetSpoolLevels {
+  status: "available" | "not_configured" | "unavailable";
+  read_at: string | null;
+  levels: FleetSpoolLevel[];
+}
+
 export interface FleetSummary {
   total_printers: number;
   queued_jobs: number;
@@ -435,9 +490,18 @@ export interface FleetSummary {
     loaded_slots: string[];
     loaded_material_slots?: Pick<
       MaterialSlotRead,
-      "slot_key" | "label" | "material_type" | "material_brand" | "spool_filament_id" | "color_hex"
+      | "slot_key"
+      | "label"
+      | "material_type"
+      | "material_brand"
+      | "spool_filament_id"
+      | "color_hex"
+      | "spool_id"
+      | "spool_name"
+      | "remain_percent"
     >[];
     telemetry?: FleetPrinterTelemetry | null;
+    power?: FleetPrinterPower | null;
     nozzle_diameter_mm: number | null;
     current_job_id: number | null;
     current_job_name: string | null;
@@ -452,6 +516,7 @@ export interface FleetSummary {
 }
 
 export interface QueueJobCreate {
+  feed_assignment?: FeedSelection[];
   file_id: number;
   plate_index?: number | null;
   strategy: RoutingStrategy;
@@ -459,12 +524,17 @@ export interface QueueJobCreate {
   spool_id?: number | null;
   spool_name?: string | null;
   spool_filament_id?: number | null;
+  /** Per-tool plan; sent instead of the single `spool_*` fields. */
+  spool_plan?: PlannedSpoolWrite[];
+  spool_selection_target?: string;
   priority?: JobPriority;
   target_group?: string | null;
   compatibility_policy?: CompatibilityPolicy;
+  compatibility_confirmation?: string;
 }
 
 export interface QueueJobUpdate {
+  feed_assignment?: FeedSelection[];
   strategy?: RoutingStrategy;
   printer_id?: number | null;
   queue_position?: number;
@@ -472,27 +542,33 @@ export interface QueueJobUpdate {
   priority?: JobPriority;
   target_group?: string | null;
   compatibility_policy?: CompatibilityPolicy;
+  compatibility_confirmation?: string;
 }
 
 export interface MaterialToolRead {
   tool_key: string;
   label: string;
   nozzle_diameter_mm: number | null;
-  source: "manual" | "bambu_ams" | "moonraker_spoolman";
+  source: "manual" | "bambu_ams" | "moonraker_spoolman" | "qidi_box";
   observed_at: string | null;
   stale: boolean;
 }
 
 export interface MaterialSlotRead {
+  tray_uuid?: string | null;
+  tray_info_idx?: string | null;
+  remain_percent?: number | null;
   slot_key: string;
   label: string;
   tool_key: string | null;
   state: "loaded" | "empty" | "unknown";
-  source: "manual" | "bambu_ams" | "moonraker_spoolman";
+  source: "manual" | "bambu_ams" | "moonraker_spoolman" | "qidi_box";
   confidence: "operator_set" | "provider_reported" | "externally_tracked";
   material_type: string | null;
   material_brand: string | null;
   color_hex: string | null;
+  /** A Moonraker or FilaMan reference with unverified inventory identity. */
+  external_spool_id?: number | null;
   spool_id: number | null;
   spool_name: string | null;
   spool_filament_id: number | null;
@@ -509,8 +585,13 @@ export interface PrinterMaterialStateRead {
 }
 
 export interface ManualMaterialStateUpdate {
+  mode?: "merge" | "replace";
+  removed_slot_keys?: string[];
   expected_updated_at?: string;
-  tools: Array<{ tool_key: string; label: string; nozzle_diameter_mm?: number | null }>;
+  tools: Array<
+    | { tool_key: string; label: string; nozzle_diameter_mm?: number | null }
+    | { tool_key: "tool0"; label?: never; nozzle_diameter_mm: number | null }
+  >;
   slots: Array<{
     slot_key: string;
     label: string;
@@ -522,7 +603,17 @@ export interface ManualMaterialStateUpdate {
     spool_id?: number | null;
     spool_name?: string | null;
     spool_filament_id?: number | null;
+    spool_selection_target?: string;
   }>;
+}
+
+export interface CompatibilityPrinterRead {
+  printer_id: number;
+  verdict: CompatibilityVerdict;
+  reasons: string[];
+  missing_materials: string[];
+  color_advisories: string[];
+  compatibility_confirmation?: string | null;
 }
 
 export interface CompatibilityRead {
@@ -533,13 +624,7 @@ export interface CompatibilityRead {
     color_hex: string | null;
   }>;
   nozzle_diameter_mm: number | null;
-  printers: Array<{
-    printer_id: number;
-    verdict: CompatibilityVerdict;
-    reasons: string[];
-    missing_materials: string[];
-    color_advisories: string[];
-  }>;
+  printers: CompatibilityPrinterRead[];
 }
 
 export interface BatchCreate extends QueueJobCreate {

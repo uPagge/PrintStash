@@ -132,6 +132,119 @@ class TestBrowserCapture:
         )
         assert cancel_after_review.status_code == 409, cancel_after_review.text
 
+    async def _import_archives(self, api, superuser_headers, archives):
+        from tests.factories.capture import capture_source
+
+        url = "https://www.printables.com/model/1234-meshes"
+        captured = await api.post(
+            "/api/v1/inbox/capture-upload-slots",
+            headers=superuser_headers,
+            json={
+                "source_url": url,
+                "capture_source": capture_source(
+                    provider="printables",
+                    canonical_url=url,
+                    source_item_id="1234",
+                    fields={
+                        "title": {"value": "Mesh collection", "origin": "confirmed"}
+                    },
+                ),
+                "files": [
+                    {
+                        "id": key,
+                        "filename": f"{key}.zip",
+                        "media_type": "application/octet-stream",
+                        "size_bytes": len(original),
+                        "sha256": hashlib.sha256(original).hexdigest(),
+                    }
+                    for key, original in archives.items()
+                ],
+            },
+        )
+        assert captured.status_code == 201, captured.text
+        item_id = captured.json()["item"]["id"]
+        for slot in captured.json()["slots"]:
+            uploaded = await api.put(
+                f"/api/v1/inbox/capture-upload-slots/{slot['id']}",
+                headers={
+                    **superuser_headers,
+                    "Content-Type": "application/octet-stream",
+                },
+                content=archives[slot["source_file_id"]],
+            )
+            assert uploaded.status_code == 200, uploaded.text
+        finalized = await api.post(
+            f"/api/v1/inbox/{item_id}/capture-upload-finalize",
+            headers=superuser_headers,
+        )
+        assert finalized.status_code == 200, finalized.text
+        imported = await api.post(
+            f"/api/v1/inbox/{item_id}/import",
+            headers=superuser_headers,
+            json={"selected_ids": list(archives)},
+        )
+        assert imported.status_code == 200, imported.text
+        settle()
+        item = (
+            await api.get(f"/api/v1/inbox/{item_id}", headers=superuser_headers)
+        ).json()
+        assert item["state"] == "completed", item
+        return item
+
+    @pytest.mark.asyncio
+    async def test_printables_zip_selection_is_independent(
+        self, api, superuser_headers, e2e_db
+    ):
+        from tests.factories.content import zip_bytes
+
+        archives = {
+            "boat": zip_bytes(
+                {"3dbenchy.stl": (TESTDATA_DIR / "benchy/3dbenchy.stl").read_bytes()}
+            ),
+            "cube": zip_bytes(
+                {
+                    "Calibration Cube.stl": (
+                        TESTDATA_DIR / "Calibration Cube.stl"
+                    ).read_bytes()
+                }
+            ),
+        }
+        item = await self._import_archives(api, superuser_headers, archives)
+        assert len({r["model_id"] for r in item["results"]}) == 2
+
+    @pytest.mark.asyncio
+    async def test_printables_zip_keeps_meshes_on_one_model(
+        self, api, superuser_headers, e2e_db
+    ):
+        from tests.factories.content import zip_bytes
+
+        meshes = {
+            "3dbenchy.stl": (TESTDATA_DIR / "benchy/3dbenchy.stl").read_bytes(),
+            "Calibration Cube.stl": (
+                TESTDATA_DIR / "Calibration Cube.stl"
+            ).read_bytes(),
+        }
+        item = await self._import_archives(
+            api, superuser_headers, {"parts": zip_bytes(meshes)}
+        )
+        results = item["results"]
+        assert len(results) == 2
+        assert {r["model_id"] for r in results} == {item["resulting_model_id"]}
+        assert len({r["file_id"] for r in results}) == 2
+        assert {r["original_filename"] for r in results} == set(meshes)
+        detail = await api.get(
+            f"/api/v1/models/{item['resulting_model_id']}", headers=superuser_headers
+        )
+        assert detail.json()["name"] == "Mesh collection"
+        assert {f["id"] for f in detail.json()["files"]} == {
+            r["file_id"] for r in results
+        }
+        for result in results:
+            download = await api.get(
+                f"/api/v1/files/{result['file_id']}/download", headers=superuser_headers
+            )
+            assert download.content == meshes[result["original_filename"]]
+
     @pytest.mark.asyncio
     async def test_preserves_capture_artifact_content(
         self, api, superuser_headers, e2e_db
@@ -767,3 +880,82 @@ class TestBrowserGalleryCapture:
             chosen.json()["thumbnail_url"], headers=superuser_headers
         )
         assert _dominant_channel(chosen_image.content) == expected[1]
+
+
+class TestCaptureOnStorageWithoutFileIdentity:
+    """#681: a FUSE, virtiofs or network data volume cannot prove file identity."""
+
+    @pytest.mark.asyncio
+    async def test_reviewed_capture_can_be_deleted_with_its_files(
+        self, api, superuser_headers, e2e_db, monkeypatch
+    ):
+        from app.db.models import CaptureUploadSlot, StorageDeleteIntent
+        from app.modules.storage.storage_backend import probes
+        from app.modules.storage.storage_backend.contracts import ObjectIdentity
+        from app.modules.storage.storage_deletion import (
+            process_storage_delete_intents,
+        )
+        from tests.factories.capture import DEFAULT_SOURCE_URL, capture_source
+
+        monkeypatch.setattr(probes, "detect_fs_kind", lambda _root: "unknown")
+        backend = get_backend()
+        backend.ensure_setup()
+        assert backend.capabilities.object_identity is ObjectIdentity.NONE
+        package = (FIXTURES_DIR / "sample.gcode").read_bytes()
+
+        captured = await api.post(
+            "/api/v1/inbox/capture-sessions",
+            headers=superuser_headers,
+            json={
+                "request_key": "no-file-identity",
+                "source_url": DEFAULT_SOURCE_URL,
+                "capture_source": capture_source(),
+                "files": [{"id": "part", "name": "part.gcode", "file_type": "gcode"}],
+            },
+        )
+        assert captured.status_code == 201, captured.text
+        item_id = captured.json()["item"]["id"]
+        declared = await api.post(
+            f"/api/v1/inbox/{item_id}/capture-files",
+            headers=superuser_headers,
+            json={
+                "id": "part",
+                "filename": "part.gcode",
+                "media_type": "application/octet-stream",
+                "size_bytes": len(package),
+                "sha256": hashlib.sha256(package).hexdigest(),
+            },
+        )
+        assert declared.status_code == 201, declared.text
+        uploaded = await api.put(
+            f"/api/v1/inbox/capture-upload-slots/{declared.json()['id']}",
+            headers={**superuser_headers, "Content-Type": "application/octet-stream"},
+            content=package,
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        finalized = await api.post(
+            f"/api/v1/inbox/{item_id}/capture-upload-finalize",
+            headers=superuser_headers,
+        )
+        assert finalized.status_code == 200, finalized.text
+        assert finalized.json()["state"] == "review"
+        slot = e2e_db.get(CaptureUploadSlot, declared.json()["id"])
+        assert slot is not None and slot.storage_key is not None
+        storage_key = slot.storage_key
+        stored = Path(storage_key)
+        assert stored.read_bytes() == package
+
+        deleted = await api.delete(
+            f"/api/v1/inbox/{item_id}", headers=superuser_headers
+        )
+
+        assert deleted.status_code == 204, deleted.text
+        listed = await api.get("/api/v1/inbox", headers=superuser_headers)
+        assert item_id not in {item["id"] for item in listed.json()}
+        process_storage_delete_intents()
+        assert not stored.exists()
+        e2e_db.expire_all()
+        [intent] = e2e_db.exec(
+            select(StorageDeleteIntent).where(StorageDeleteIntent.key == storage_key)
+        ).all()
+        assert (intent.authorization_mode, intent.status) == ("guarded", "completed")

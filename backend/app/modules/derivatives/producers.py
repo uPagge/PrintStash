@@ -15,11 +15,12 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from printstash_core.gcode.print_demand import read_print_demand
 from printstash_core.gcode.settings import CapturedSettings, capture_settings
 from printstash_core.mesh.measurements import (
     VolumeNotCalculated,
@@ -45,6 +46,7 @@ from app.db.models import (
     DerivativeState,
     File,
     FilePlate,
+    FilePlateMaterialRequirement,
     FileType,
     JobKind,
     Metadata,
@@ -71,14 +73,17 @@ from app.modules.media.mesh_contracts import (
 )
 from app.modules.media.mesh_isolation import MeshWorkerError
 from app.modules.media.preview_contracts import PreviewImageKind
+from app.modules.media.project_conversion import ProjectConversionError
 from app.modules.media.sliced_archive import (
     SlicedArchive,
     SlicedGeometry,
     inspect_sliced_archive,
     read_archive_image,
+    read_plate_filaments,
 )
 from app.modules.media.sliced_gcode import is_container, plate_toolpath
 from app.modules.media.source_preparation import reserve_sources
+from app.modules.media.stl_isolation import PreparedSTL
 from app.modules.media.three_mf_preview import (
     EmbeddedGcodeError,
     list_embedded_gcode_plates,
@@ -102,7 +107,7 @@ from app.modules.storage.storage_ownership import (
 from app.modules.work.contracts import JobExecution
 from app.runtime.native_admission import AdmissionTooLarge
 
-from . import records
+from . import gcode_demand, records
 from .kinds import group
 
 logger = get_logger(__name__)
@@ -156,7 +161,8 @@ def _begin(
     *,
     execution: JobExecution | None = None,
     claimed: Callable[
-        [Session, File, dict[DerivativeKind, records.DerivativeAttempt]], None
+        [Session, File, dict[DerivativeKind, records.DerivativeAttempt], SystemConfig],
+        None,
     ]
     | None = None,
 ) -> tuple[File, dict[DerivativeKind, records.DerivativeAttempt]] | None:
@@ -172,30 +178,16 @@ def _begin(
     with get_session_factory().scoped_session() as session:
         if execution is not None:
             records.require_execution(session, execution)
-        policy.lock_enabled(session, definition)
+        config = policy.lock_enabled(session, definition)
         try:
             file_row = _live_file(session, file_id)
         except ArtifactGone:
             return None
-        kinds = group(definition).recipes_for(file_row.file_type)
-        needed = records.needed(session, file_row, kinds, now=now)
-        if definition is JobKind.DERIVATIVES_PREVIEWS and execution is not None:
-            # This exact Job execution owns the active-subject claim. A DBOS
-            # replay after process death must fence its stranded RUNNING token,
-            # rather than treating it as somebody else's recent work.
-            needed.update(
-                kind
-                for kind, row in records.rows_for(session, file_row).items()
-                if kind in kinds and row.state is DerivativeState.RUNNING
-            )
-        attempts = {}
-        for kind in needed:
-            row = records.begin(session, file_row, kind, kinds[kind], now=now)
-            attempts[kind] = records.attempt(
-                session, file_row, row, execution=execution
-            )
+        attempts = records.begin_group(
+            session, file_row, definition, now=now, execution=execution
+        )
         if claimed is not None:
-            claimed(session, file_row, attempts)
+            claimed(session, file_row, attempts, config)
         # Load what the caller reads while this transaction is still open: a
         # refresh after the commit is a second transaction.
         session.flush()
@@ -471,15 +463,7 @@ def _derive_mesh(
     from .mesh_continuation_values import FingerprintPlan
     from .preview_publication import PassClaim
 
-    with phases.phase("options"):
-        options = extraction_options(get_session_factory())
-    plan = (
-        FingerprintPlan(
-            ALGORITHM_VERSION, options.get("triangle_cap", MAX_ANALYSIS_FACES)
-        )
-        if options.get("include_fingerprint", False)
-        else None
-    )
+    plan: FingerprintPlan | None = None
     pending: mesh_continuations.MeshContinuation | None = None
     views: PassClaim | None = None
     recreate_embedded = False
@@ -488,16 +472,26 @@ def _derive_mesh(
         session: Session,
         claimed_file: File,
         claimed_kinds: dict[DerivativeKind, records.DerivativeAttempt],
+        config: SystemConfig,
     ) -> None:
         # The claim already holds the Job, the generation and this Artifact:
         # durable fingerprint intent is resumed under those same locks.
-        nonlocal pending, views, recreate_embedded
+        nonlocal pending, views, recreate_embedded, plan
+        # The producer lock pins this configuration in the session. Use the
+        # same snapshot for extraction, embedded covers and rendering, even
+        # if a settings edit commits while the worker is starting.
+        options = extraction_options(session)
+        if options.get("include_fingerprint", False):
+            plan = FingerprintPlan(
+                ALGORITHM_VERSION, options.get("triangle_cap", MAX_ANALYSIS_FACES)
+            )
+        render_scope.enter_context(appearance_scope(policy.render_appearance(config)))
         if (
             claimed_file.file_type is FileType.THREE_MF
             and DerivativeKind.THUMBNAIL in claimed_kinds
         ):
             recreate_embedded = policy.effective_setting(
-                session.get(SystemConfig, 1),
+                config,
                 policy.SettingName.RECREATE_EMBEDDED_COVERS,
             )
         pending = mesh_continuations.resume(
@@ -520,10 +514,6 @@ def _derive_mesh(
     if begun is None:
         return Outcome({})
     file_row, attempts = begun
-    with get_session_factory().scoped_session() as session:
-        render_scope.enter_context(
-            appearance_scope(policy.render_appearance(session.get(SystemConfig, 1)))
-        )
     outcome: dict[DerivativeKind, DerivativeState] = {}
     if not attempts and pending is None and views is None:
         return Outcome(outcome)
@@ -645,7 +635,12 @@ def _derive_mesh(
                         normalize=True,
                         preserve_frame=frame.strategy is ThumbnailStrategy.FULL,
                         strategy=frame.strategy.value,
-                        renderer_encoded=frame.strategy is ThumbnailStrategy.FULL,
+                        renderer_encoded=frame.strategy
+                        in (
+                            ThumbnailStrategy.FULL,
+                            ThumbnailStrategy.STREAMING,
+                            ThumbnailStrategy.FALLBACK,
+                        ),
                         complete=frame.coverage.preview
                         in (
                             PreviewCoverage.COMPLETE,
@@ -930,9 +925,12 @@ def _derive_gcode(file_id: int, *, execution: JobExecution | None = None) -> Out
     started = time.monotonic()
     meta: dict[str, Any] = {}
     captured = CapturedSettings()
+    plain_demand = None
     plate_metadata: list[dict[str, Any]] = []
     image: bytes | None = None
     embedded_kind = PreviewImageKind.SLICER_RENDER
+    filament_count = None
+    slice_filaments: dict[int, list[dict[str, Any]]] = {}
     sliced = None
     try:
         with resolve(file_row).materialize() as source:
@@ -944,6 +942,9 @@ def _derive_gcode(file_id: int, *, execution: JobExecution | None = None) -> Out
                     elif is_container(file_row):
                         plates = list_embedded_gcode_plates(source)
                         if plates:
+                            filament_count, slice_filaments = read_plate_filaments(
+                                source
+                            )
                             for number in plates:
                                 with plate_toolpath(source, number) as toolpath:
                                     parsed = gcode_parser.parse(toolpath)
@@ -999,6 +1000,12 @@ def _derive_gcode(file_id: int, *, execution: JobExecution | None = None) -> Out
                     else:
                         meta = gcode_parser.parse(source)
                         captured = capture_settings(source)
+                        if gcode_demand.plain_gcode(file_row):
+                            plain_demand = read_print_demand(
+                                source,
+                                source_sha256=file_row.sha256,
+                                checkpoint=checkpoint,
+                            )
                 except ResinFormatError, EmbeddedGcodeError:
                     _fail(
                         attempts[DerivativeKind.METADATA],
@@ -1035,10 +1042,12 @@ def _derive_gcode(file_id: int, *, execution: JobExecution | None = None) -> Out
     duration_ms = int((time.monotonic() - started) * 1000)
 
     if DerivativeKind.METADATA in needed and DerivativeKind.METADATA not in outcome:
+        from app.modules.printing.expenses import jobs as settlement_jobs
+        from app.modules.printing.expenses import late_material
         from app.modules.printing.profile_detection import upsert_detected_profiles
 
         with get_session_factory().scoped_session() as session:
-            records.mark_ready(
+            published_file = records.mark_ready(
                 session,
                 attempts[DerivativeKind.METADATA],
                 now=utcnow(),
@@ -1046,6 +1055,11 @@ def _derive_gcode(file_id: int, *, execution: JobExecution | None = None) -> Out
                     "slicer": meta.get("slicer_name"),
                     "slicer_settings": asdict(captured),
                     "plate_metadata": plate_metadata,
+                    **(
+                        gcode_demand.publication(file_row, plain_demand)
+                        if plain_demand is not None
+                        else {}
+                    ),
                     **(_sliced_output(file_row, sliced) if sliced is not None else {}),
                 },
                 duration_ms=duration_ms,
@@ -1063,8 +1077,39 @@ def _derive_gcode(file_id: int, *, execution: JobExecution | None = None) -> Out
                     setattr(row, name, value)
             session.add(row)
             _replace_material_requirements(
-                session, file_id, meta.get("material_requirements")
+                session,
+                file_id,
+                None if is_container(file_row) else meta.get("material_requirements"),
             )
+            if is_container(file_row):
+                session.exec(delete(FilePlate).where(col(FilePlate.file_id) == file_id))
+                for details in plate_metadata:
+                    number = details["number"]
+                    plate = FilePlate(
+                        file_id=file_id,
+                        number=number,
+                        object_count=0,
+                        project_filament_count=filament_count,
+                    )
+                    session.add(plate)
+                    session.flush()
+                    assert plate.id is not None
+                    entries = slice_filaments.get(number)
+                    if entries is None:
+                        entries = details["metadata"].get("material_requirements") or []
+                    for entry in entries:
+                        session.add(
+                            FilePlateMaterialRequirement(plate_id=plate.id, **entry)
+                        )
+            if published_file.file_type is FileType.GCODE:
+                late_material.publish(
+                    session,
+                    published_file,
+                    meta,
+                    plate_metadata,
+                    slice_filaments,
+                    request=settlement_jobs.request,
+                )
             session.commit()
             try:
                 if file_row.file_type is not FileType.RESIN:
@@ -1253,6 +1298,9 @@ def derive_mesh(file_id: int, *, execution: JobExecution | None = None) -> Outco
 def _derive_plates(file_id: int, *, execution: JobExecution | None = None) -> Outcome:
     """The plates a slicer project 3MF lays out, or ``skipped`` without any."""
     from app.modules.media import three_mf_plates
+    from app.modules.media.three_mf_package import NoProjectMetadata
+
+    from . import project_metadata
 
     begun = _begin(file_id, JobKind.DERIVATIVES_PLATES, execution=execution)
     if begun is None:
@@ -1264,7 +1312,7 @@ def _derive_plates(file_id: int, *, execution: JobExecution | None = None) -> Ou
     started = time.monotonic()
     try:
         with resolve(file_row).materialize() as source:
-            layout = three_mf_plates.read_layout(source)
+            layout = three_mf_plates.inspect_layout(source)
     except ArtifactContentError:
         _fail(attempt, "invalid_source", deterministic=False)
         return Outcome({DerivativeKind.PLATES: DerivativeState.FAILED})
@@ -1272,9 +1320,17 @@ def _derive_plates(file_id: int, *, execution: JobExecution | None = None) -> Ou
         _fail(attempt, exc.failure.value, deterministic=True)
         return Outcome({DerivativeKind.PLATES: DerivativeState.FAILED})
     with get_session_factory().scoped_session() as session:
-        if layout is None:
-            records.mark_skipped(session, attempt, "no_plate_layout", now=utcnow())
-            state = DerivativeState.SKIPPED
+        if isinstance(layout, NoProjectMetadata):
+            states = project_metadata.mark_absent(session, attempt)
+            layout = None
+        elif layout is None:
+            records.mark_skipped(
+                session,
+                attempt,
+                project_metadata.SKIP_REASONS[DerivativeKind.PLATES],
+                now=utcnow(),
+            )
+            states = {DerivativeKind.PLATES: DerivativeState.SKIPPED}
         else:
             records.mark_ready(
                 session,
@@ -1283,7 +1339,7 @@ def _derive_plates(file_id: int, *, execution: JobExecution | None = None) -> Ou
                 output={"plates": len(layout.plates)},
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-            state = DerivativeState.READY
+            states = {DerivativeKind.PLATES: DerivativeState.READY}
         # Rows from an earlier recipe or bytes never outlive the current outcome.
         session.exec(delete(FilePlate).where(col(FilePlate.file_id) == file_id))
         for plate in layout.plates if layout is not None else ():
@@ -1301,13 +1357,16 @@ def _derive_plates(file_id: int, *, execution: JobExecution | None = None) -> Ou
                 )
             )
         session.commit()
-    return Outcome({DerivativeKind.PLATES: state})
+    return Outcome(states)
 
 
 def _derive_project_profile(
     file_id: int, *, execution: JobExecution | None = None
 ) -> Outcome:
-    from app.modules.media.three_mf_profile import ProfileError, read_profile
+    from app.modules.media.three_mf_package import NoProjectMetadata
+    from app.modules.media.three_mf_profile import ProfileError, inspect_profile
+
+    from . import project_metadata
 
     begun = _begin(file_id, JobKind.DERIVATIVES_PROJECT_PROFILE, execution=execution)
     if begun is None or DerivativeKind.PROJECT_PROFILE not in begun[1]:
@@ -1317,7 +1376,7 @@ def _derive_project_profile(
     started = time.monotonic()
     try:
         with resolve(file_row).materialize() as source:
-            profile = read_profile(source)
+            profile = inspect_profile(source)
     except ArtifactContentError:
         _fail(attempt, "invalid_source", deterministic=False)
         return Outcome({DerivativeKind.PROJECT_PROFILE: DerivativeState.FAILED})
@@ -1325,9 +1384,16 @@ def _derive_project_profile(
         _fail(attempt, exc.failure.value, deterministic=True)
         return Outcome({DerivativeKind.PROJECT_PROFILE: DerivativeState.FAILED})
     with get_session_factory().scoped_session() as session:
-        if profile is None:
-            records.mark_skipped(session, attempt, "no_project_settings", now=utcnow())
-            state = DerivativeState.SKIPPED
+        if isinstance(profile, NoProjectMetadata):
+            states = project_metadata.mark_absent(session, attempt)
+        elif profile is None:
+            records.mark_skipped(
+                session,
+                attempt,
+                project_metadata.SKIP_REASONS[DerivativeKind.PROJECT_PROFILE],
+                now=utcnow(),
+            )
+            states = {DerivativeKind.PROJECT_PROFILE: DerivativeState.SKIPPED}
         else:
             records.mark_ready(
                 session,
@@ -1336,9 +1402,9 @@ def _derive_project_profile(
                 output=asdict(profile),
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-            state = DerivativeState.READY
+            states = {DerivativeKind.PROJECT_PROFILE: DerivativeState.READY}
         session.commit()
-    return Outcome({DerivativeKind.PROJECT_PROFILE: state})
+    return Outcome(states)
 
 
 derive_project_profile = _announced(_derive_project_profile)
@@ -1347,14 +1413,29 @@ derive_plates = _announced(_derive_plates)
 derive_toolpath = _announced(_derive_toolpath)
 
 
-def _derive_viewer_stl(
-    file_id: int, *, execution: JobExecution | None = None
+def _viewer_output(
+    file_id: int,
+    *,
+    execution: JobExecution | None,
+    definition: JobKind,
+    kind: DerivativeKind,
+    name: str,
+    suffix: str,
+    encode: Callable[[PreparedSTL, Path], AbstractContextManager[PreparedSTL]]
+    | None = None,
 ) -> Outcome:
-    begun = _begin(file_id, JobKind.DERIVATIVES_VIEWER_STL, execution=execution)
-    if begun is None or DerivativeKind.VIEWER_STL not in begun[1]:
+    """Publish what the 3D viewer reads for one Artifact.
+
+    The source is prepared as STL in a supervised worker (an STL source is
+    copied as uploaded). ``encode`` turns that STL into the published output in
+    a second worker; without it the STL itself is published. ``name`` spells
+    the storage key and the capacity roles.
+    """
+    begun = _begin(file_id, definition, execution=execution)
+    if begun is None or kind not in begun[1]:
         return Outcome({})
     file, attempts = begun
-    attempt = attempts[DerivativeKind.VIEWER_STL]
+    attempt = attempts[kind]
     started = time.monotonic()
 
     def failed(reason: ThumbnailFailureReason, *, deterministic: bool) -> Outcome:
@@ -1364,7 +1445,7 @@ def _derive_viewer_stl(
             deterministic=deterministic,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
-        return Outcome({DerivativeKind.VIEWER_STL: DerivativeState.FAILED})
+        return Outcome({kind: DerivativeState.FAILED})
 
     def require_current_execution() -> None:
         checkpoint(force=True)
@@ -1373,18 +1454,25 @@ def _derive_viewer_stl(
                 records.require_execution(session, execution)
 
     output_limit = stl_isolation.MAX_STL_BYTES
+    # The prepared STL and, when encoded, the output beside it.
+    staged = output_limit * (2 if encode is not None else 1)
+    preparation, publication = (
+        ("mesh source preparation and conversion", "derived STL publication")
+        if encode is None
+        else ("mesh source preparation and encoding", "viewer mesh publication")
+    )
     try:
         with (
             reserve_sources((resolve(file),), output_bytes=output_limit) as prepared,
             CapacityManager(get_session_factory()).hold(
-                f"derive:viewer-stl:{file_id}:{time.monotonic_ns()}",
+                f"derive:{name}:{file_id}:{time.monotonic_ns()}",
                 [
                     CapacityResource.for_path(
                         prepared.directory,
-                        file.size_bytes * 2 + output_limit,
-                        role="mesh source preparation and conversion",
+                        file.size_bytes * 2 + staged,
+                        role=preparation,
                     ),
-                    vault_allocation(output_limit, role="derived STL publication"),
+                    vault_allocation(output_limit, role=publication),
                 ],
                 transient=True,
             ),
@@ -1396,19 +1484,26 @@ def _derive_viewer_stl(
                 file.file_type is FileType.THREE_MF
                 and _sliced_archive(source) is not None
             ):
-                return Outcome({DerivativeKind.VIEWER_STL: _skip_meshless(attempt)})
-            with stl_isolation.prepare_stl(
-                source,
-                file_type=file.file_type.value,
-                expected_sha256=file.sha256,
-                workspace=prepared.directory,
-            ) as output:
+                return Outcome({kind: _skip_meshless(attempt)})
+            with (
+                stl_isolation.prepare_stl(
+                    source,
+                    file_type=file.file_type.value,
+                    expected_sha256=file.sha256,
+                    workspace=prepared.directory,
+                ) as stl,
+                (
+                    encode(stl, prepared.directory)
+                    if encode is not None
+                    else nullcontext(stl)
+                ) as output,
+            ):
                 require_current_execution()
                 backend = get_backend()
                 key = backend.blob_key(
                     "_derivatives",
                     0,
-                    f"{file.sha256}-viewer-stl-r{attempt.recipe}-{attempt.token}.stl",
+                    f"{file.sha256}-{name}-r{attempt.recipe}-{attempt.token}{suffix}",
                 )
                 with get_session_factory().scoped_session() as session:
                     candidate = prepare_stream(
@@ -1418,7 +1513,7 @@ def _derive_viewer_stl(
                         output.stream,
                         expected_size=output.size,
                         sha256=output.sha256,
-                        object_kind="viewer_stl",
+                        object_kind=kind.value,
                     )
                     receipt = candidate.receipt
                     output.verify()
@@ -1456,7 +1551,257 @@ def _derive_viewer_stl(
         return failed(ThumbnailFailureReason.INVALID_SOURCE, deterministic=True)
     except OSError, StorageCollisionError:
         return failed(ThumbnailFailureReason.STORAGE, deterministic=False)
-    return Outcome({DerivativeKind.VIEWER_STL: DerivativeState.READY})
+    return Outcome({kind: DerivativeState.READY})
+
+
+def _derive_viewer_stl(
+    file_id: int, *, execution: JobExecution | None = None
+) -> Outcome:
+    return _viewer_output(
+        file_id,
+        execution=execution,
+        definition=JobKind.DERIVATIVES_VIEWER_STL,
+        kind=DerivativeKind.VIEWER_STL,
+        name="viewer-stl",
+        suffix=".stl",
+    )
+
+
+def _derive_viewer_mesh(
+    file_id: int, *, execution: JobExecution | None = None
+) -> Outcome:
+    from app.modules.media.viewer_mesh import prepare_viewer_mesh
+
+    return _viewer_output(
+        file_id,
+        execution=execution,
+        definition=JobKind.DERIVATIVES_VIEWER_MESH,
+        kind=DerivativeKind.VIEWER_MESH,
+        name="viewer-mesh",
+        suffix=".psvm",
+        encode=lambda stl, workspace: prepare_viewer_mesh(stl, workspace=workspace),
+    )
 
 
 derive_viewer_stl = _announced(_derive_viewer_stl)
+derive_viewer_mesh = _announced(_derive_viewer_mesh)
+
+
+def _derive_native_package(
+    file_id: int,
+    *,
+    execution: JobExecution | None,
+    definition: JobKind,
+    kind: DerivativeKind,
+    name: str,
+    output_limit: Callable[[int], int],
+    prepare: Callable[
+        [File, Path, Path], AbstractContextManager[tuple[PreparedSTL, dict[str, Any]]]
+    ],
+    deterministic: frozenset[str],
+) -> Outcome:
+    """Publish the package a native entry point writes for one Artifact.
+
+    ``prepare(file, source, workspace)`` converts the materialized source in a
+    supervised worker and yields the verified output with what the record
+    says about it; it refuses with :class:`MeshWorkerError` or
+    :class:`ProjectConversionError`. ``deterministic`` holds the reasons that a retry of
+    the same bytes cannot change. ``name`` spells the storage key and roles.
+    """
+    begun = _begin(file_id, definition, execution=execution)
+    if begun is None or kind not in begun[1]:
+        return Outcome({})
+    file, attempts = begun
+    attempt = attempts[kind]
+    started = time.monotonic()
+
+    def failed(reason: str, *, deterministic: bool) -> Outcome:
+        _fail(
+            attempt,
+            reason,
+            deterministic=deterministic,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        return Outcome({kind: DerivativeState.FAILED})
+
+    def require_current_execution() -> None:
+        checkpoint(force=True)
+        if execution is not None:
+            with get_session_factory().scoped_session() as session:
+                records.require_execution(session, execution)
+
+    label = name.replace("-", " ")
+    limit = output_limit(file.size_bytes)
+    try:
+        with (
+            reserve_sources((resolve(file),), output_bytes=limit) as prepared,
+            CapacityManager(get_session_factory()).hold(
+                f"derive:{name}:{file_id}:{time.monotonic_ns()}",
+                [
+                    CapacityResource.for_path(
+                        prepared.directory,
+                        file.size_bytes + limit,
+                        role=f"{label} source preparation and conversion",
+                    ),
+                    vault_allocation(limit, role=f"{label} publication"),
+                ],
+                transient=True,
+            ),
+            prepared.materialize(capacity_claimed=True) as sources,
+        ):
+            (source,) = sources
+            require_current_execution()
+            with prepare(file, source, prepared.directory) as (output, described):
+                require_current_execution()
+                backend = get_backend()
+                key = backend.blob_key(
+                    "_derivatives",
+                    0,
+                    f"{file.sha256}-{name}-r{attempt.recipe}-{attempt.token}.3mf",
+                )
+                with get_session_factory().scoped_session() as session:
+                    candidate = prepare_stream(
+                        session,
+                        backend,
+                        key,
+                        output.stream,
+                        expected_size=output.size,
+                        sha256=output.sha256,
+                        object_kind=kind.value,
+                    )
+                    receipt = candidate.receipt
+                    output.verify()
+                    if receipt.size != output.size:
+                        raise MeshWorkerError(ThumbnailFailureReason.STORAGE)
+                    records.mark_ready(
+                        session,
+                        attempt,
+                        now=utcnow(),
+                        storage_key=receipt.key,
+                        output={"size": receipt.size, **described},
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+                    session.flush()
+                    adopt_publication(session, candidate)
+                    session.commit()
+    except AdmissionTooLarge:
+        return failed(ThumbnailFailureReason.RESOURCE_LIMIT.value, deterministic=True)
+    except (MeshWorkerError, ProjectConversionError) as exc:
+        reason = exc.reason.value
+        return failed(reason, deterministic=reason in deterministic)
+    except ArtifactContentError:
+        return failed(ThumbnailFailureReason.INVALID_SOURCE.value, deterministic=True)
+    except OSError, StorageCollisionError:
+        return failed(ThumbnailFailureReason.STORAGE.value, deterministic=False)
+    return Outcome({kind: DerivativeState.READY})
+
+
+# A retry of the same bytes cannot change these; the others may pass later.
+_PACKAGE_DETERMINISTIC = frozenset(
+    reason.value
+    for reason in (
+        ThumbnailFailureReason.RESOURCE_LIMIT,
+        ThumbnailFailureReason.INVALID_SOURCE,
+        ThumbnailFailureReason.UNSUPPORTED_FORMAT,
+        ThumbnailFailureReason.UNSUPPORTED_CAPABILITY,
+        ThumbnailFailureReason.NO_GEOMETRY,
+    )
+)
+
+
+@contextmanager
+def _canonical_3mf_package(
+    file: File, source: Path, workspace: Path
+) -> Iterator[tuple[PreparedSTL, dict[str, Any]]]:
+    from app.modules.media import canonical_3mf
+
+    source_format = {
+        FileType.STL: canonical_3mf.SourceFormat.STL,
+        FileType.THREE_MF: canonical_3mf.SourceFormat.THREE_MF,
+    }[file.file_type]
+    with canonical_3mf.prepare(
+        source,
+        source_format=source_format,
+        expected_sha256=file.sha256,
+        workspace=workspace,
+    ) as output:
+        yield output, {}
+
+
+def _derive_canonical_3mf(
+    file_id: int, *, execution: JobExecution | None = None
+) -> Outcome:
+    from app.modules.media import canonical_3mf
+
+    return _derive_native_package(
+        file_id,
+        execution=execution,
+        definition=JobKind.DERIVATIVES_CANONICAL_3MF,
+        kind=DerivativeKind.CANONICAL_3MF,
+        name="canonical-3mf",
+        output_limit=canonical_3mf.output_limit,
+        prepare=_canonical_3mf_package,
+        deterministic=_PACKAGE_DETERMINISTIC,
+    )
+
+
+@contextmanager
+def _converted_project(
+    file: File, source: Path, workspace: Path
+) -> Iterator[tuple[PreparedSTL, dict[str, Any]]]:
+    from app.modules.media import project_conversion
+    from app.modules.media.three_mf_profile import (
+        ProfileError,
+        ProfileFailure,
+        read_slicer,
+    )
+
+    try:
+        slicer = read_slicer(source)
+    except ProfileError as exc:
+        reason = {
+            ProfileFailure.SLICER_IDENTITY_AMBIGUOUS: (
+                project_conversion.ConversionFailure.SLICER_IDENTITY_AMBIGUOUS
+            ),
+            ProfileFailure.MALFORMED: ThumbnailFailureReason.INVALID_SOURCE,
+            ProfileFailure.LIMITS: ThumbnailFailureReason.RESOURCE_LIMIT,
+        }[exc.failure]
+        raise ProjectConversionError(reason) from None
+    if slicer is None:
+        raise ProjectConversionError(
+            project_conversion.ConversionFailure.NOT_A_SLICER_PROJECT
+        )
+    with project_conversion.prepare(
+        source, slicer=slicer, expected_sha256=file.sha256, workspace=workspace
+    ) as output:
+        report, digest = project_conversion.read_report(output.stream)
+        yield (
+            output,
+            {
+                "target": project_conversion.TARGETS[slicer].value,
+                "report": report.model_dump(mode="json", exclude_unset=True),
+                "digest": digest,
+            },
+        )
+
+
+def _derive_project_conversion(
+    file_id: int, *, execution: JobExecution | None = None
+) -> Outcome:
+    from app.modules.media import project_conversion
+
+    return _derive_native_package(
+        file_id,
+        execution=execution,
+        definition=JobKind.DERIVATIVES_PROJECT_CONVERSION,
+        kind=DerivativeKind.PROJECT_CONVERSION,
+        name="project-conversion",
+        output_limit=project_conversion.output_limit,
+        prepare=_converted_project,
+        deterministic=_PACKAGE_DETERMINISTIC
+        | {failure.value for failure in project_conversion.ConversionFailure},
+    )
+
+
+derive_canonical_3mf = _announced(_derive_canonical_3mf)
+derive_project_conversion = _announced(_derive_project_conversion)

@@ -298,6 +298,7 @@ test.describe("settings", () => {
           active_reservations: [
             {
               operation_kind: "backup",
+              unreadable: false,
               required_bytes: 8 * 1024 ** 2,
               roles: ["backups"],
               durable: false,
@@ -1571,7 +1572,7 @@ test.describe("settings", () => {
 
     await page.goto("/settings?section=trash");
     const item = page
-      .getByRole("region", { name: "Deleted models and multipart sets" })
+      .getByRole("region", { name: "Deleted items" })
       .getByText(name, { exact: true });
     await expect(item).toBeVisible();
 
@@ -1597,7 +1598,7 @@ test.describe("settings", () => {
       const candidates = page.getByRole("list", { name: "Items in this cleanup preview" });
       await expect(candidates.getByRole("listitem").first()).toBeVisible();
       await expect(
-        page.getByRole("region", { name: "Deleted models and multipart sets" }).getByText(name),
+        page.getByRole("region", { name: "Deleted items" }).getByText(name),
       ).toBeVisible();
       const digest = await page.getByText(/^[0-9a-f]{64}$/).textContent();
       expect(digest).not.toBeNull();
@@ -1612,7 +1613,7 @@ test.describe("settings", () => {
       await page.getByRole("button", { name: "Verify backup and quarantine" }).click();
       expect((await refused).status()).toBe(409);
       await expect(
-        page.getByRole("region", { name: "Deleted models and multipart sets" }).getByText(name),
+        page.getByRole("region", { name: "Deleted items" }).getByText(name),
       ).toBeVisible();
 
       await page.getByRole("button", { name: "Abort plan" }).click();
@@ -1717,6 +1718,51 @@ test.describe("settings", () => {
     } finally {
       const dismissed = await page.request.delete(`/api/v1/inbox/${staged.itemId}`);
       expect(dismissed.ok()).toBe(true);
+    }
+  });
+});
+
+test.describe("Printer telemetry sampling", () => {
+  test("the setup step's choice is what Settings shows after a reload", async ({ page }) => {
+    const endpoint = "/api/v1/analytics/telemetry/sampling";
+    const original = await (await page.request.get(endpoint)).json();
+    try {
+      await page.goto("/setup-telemetry");
+      await expect(page.getByRole("heading", { name: "Record printer telemetry" })).toBeVisible();
+      // The real-backend suite runs without analytics, so telemetry starts off.
+      const record = page.getByRole("switch", { name: "Record printer telemetry" });
+      await expect(record).toHaveAttribute("aria-checked", "false");
+      await expect(page.getByRole("radio", { name: /^60 seconds/ })).toBeDisabled();
+      await record.click();
+      await page.getByRole("radio", { name: /^60 seconds/ }).check();
+      await page.getByRole("button", { name: "Save telemetry", exact: true }).click();
+      await expect(page).toHaveURL(/\/getting-started$/);
+
+      await page.goto("/settings?section=maintenance");
+      await collapseNavigationSidebar(page);
+      const card = page.getByRole("group", { name: "Printer telemetry sampling" });
+      await expect(card.getByRole("radio", { name: /^60 seconds/ })).toBeChecked();
+      await expect(card.getByText("Current setting from: Settings")).toBeVisible();
+
+      await card.getByRole("switch", { name: "Record printer telemetry" }).click();
+      await expect(card.getByRole("radio", { name: /^60 seconds/ })).toBeDisabled();
+      await card.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(card.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+      await page.reload();
+      await expect(card.getByRole("switch", { name: "Record printer telemetry" })).toHaveAttribute(
+        "aria-checked",
+        "false",
+      );
+      expect(await (await page.request.get(endpoint)).json()).toMatchObject({
+        enabled: false,
+        interval: "60s",
+        source: "settings",
+      });
+    } finally {
+      const restored = await page.request.put(endpoint, {
+        data: { enabled: original.enabled, interval: original.interval },
+      });
+      expect(restored.ok()).toBe(true);
     }
   });
 });

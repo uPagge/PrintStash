@@ -64,7 +64,7 @@ async function previewExpiredTrashWithoutApproval(page: Page, modelName: string)
 
   await expect(page.getByText("Preview ready", { exact: true })).toBeVisible();
   await expect(
-    page.getByRole("region", { name: "Deleted models and multipart sets" }).getByText(modelName),
+    page.getByRole("region", { name: "Deleted items" }).getByText(modelName),
   ).toBeVisible();
   const digest = await page.getByText(/^[0-9a-f]{64}$/).textContent();
   expect(digest).not.toBeNull();
@@ -79,7 +79,7 @@ async function previewExpiredTrashWithoutApproval(page: Page, modelName: string)
   await page.getByRole("button", { name: "Verify backup and quarantine" }).click();
   expect((await refused).status()).toBe(409);
   await expect(
-    page.getByRole("region", { name: "Deleted models and multipart sets" }).getByText(modelName),
+    page.getByRole("region", { name: "Deleted items" }).getByText(modelName),
   ).toBeVisible();
 
   await page.getByRole("button", { name: "Abort plan" }).click();
@@ -106,6 +106,8 @@ test.describe("storage provider setup", () => {
     await page.getByLabel("Root").fill("vault-data");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Customize previews" })).toBeVisible();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Record printer telemetry" })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await page.getByRole("button", { name: "Create account" }).click();
     await expect(page).toHaveURL(/\/getting-started$/);

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
 from typing import List, Literal, Optional
 from urllib.parse import urlparse
@@ -20,6 +20,11 @@ from app.schemas.editing import EditingBase
 from app.schemas.mesh_measurements import VolumeMeasurementRead
 from app.schemas.orca import OrcaNativeContext
 from app.schemas.previews import ModelPreviewRead
+from app.schemas.print_spools import (
+    PlannedSpoolRead,
+    ReportedSpoolRead,
+    SpoolPlanRequest,
+)
 from app.schemas.printers import (
     PrintJobIdentityRead,
     PrintJobReportedMetadataRead,
@@ -97,6 +102,11 @@ class FileRead(BaseModel):
     uploaded_at: datetime
     tags: List[str] = []
     metadata: Optional[MetadataRead] = None
+    # The compact mesh the 3D viewer downloads, once derived. Without it the
+    # viewer reads ``/files/{id}/stl``.
+    viewer_mesh_url: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class TrashedSourceFileRead(BaseModel):
@@ -256,6 +266,11 @@ class ModelPrintJobRead(BaseModel):
     production_cost: JobProductionCost | None = None
     spool_id: Optional[int] = None
     spool_name: Optional[str] = None
+    # The operator's plan and the printer's report for this attempt.
+    planned_spools: list[PlannedSpoolRead]
+    reported_spools: list[ReportedSpoolRead]
+    plate_index: int | None
+    batch_id: int | None
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     created_at: datetime
@@ -485,6 +500,24 @@ class TrashPurgeRead(BaseModel):
     resources_blocked: int = 0
 
 
+class TrashedCollectionRead(BaseModel):
+    """A trashed collection whose parent is live, with the trashed tree below it."""
+
+    id: int
+    name: str
+    path: str
+    # Where a restore puts it back: the live parent's path, or None at the root.
+    parent_path: Optional[str] = None
+    # Trashed collections below it, purged with it.
+    descendant_count: int
+    deleted_at: datetime
+    expires_at: Optional[datetime] = None
+
+
+class CollectionTrashPurgeRead(TrashPurgeRead):
+    purged_collection_ids: List[int]
+
+
 class ModelBatchFailure(BaseModel):
     model_id: int
     reason: str
@@ -563,6 +596,45 @@ class VaultStatsRead(BaseModel):
     printer_count: int = 0
     indexed_size_bytes: int = 0
     storage: StorageUsageRead
+
+
+class LibraryCountsRead(BaseModel):
+    """Model and file totals for a dashboard, scoped to the caller's model access."""
+
+    model_count: int
+    file_count: int
+
+
+class HeaviestModelRead(BaseModel):
+    """A Model and the bytes its live files take."""
+
+    model_id: int
+    name: str
+    size_bytes: int
+    file_count: int
+
+
+class LibraryGrowthWeek(BaseModel):
+    starts_on: date
+    added: int
+
+
+class LibraryGrowthRead(BaseModel):
+    """What the caller can view, and how many Models arrived each week."""
+
+    model_count: int
+    file_count: int
+    collection_count: int
+    weeks: list[LibraryGrowthWeek]
+
+
+class CollectionSizeRead(BaseModel):
+    """A collection and how many viewable Models it holds directly."""
+
+    collection_id: int
+    name: str
+    path: str
+    model_count: int
 
 
 class CollectionStatRead(BaseModel):
@@ -681,7 +753,7 @@ class ModelUpdate(BaseModel):
         return stripped
 
 
-class ManualPrintJobCreate(BaseModel):
+class ManualPrintJobCreate(SpoolPlanRequest):
     model_config = ConfigDict(extra="forbid")
 
     # Either reference a registered printer (`printer_id`) or pass a free-text
@@ -690,9 +762,6 @@ class ManualPrintJobCreate(BaseModel):
     printer_name: Optional[str] = Field(default=None, max_length=128)
     file_id: int
     state: PrintJobState = PrintJobState.COMPLETED
-    spool_id: Optional[int] = None
-    spool_name: Optional[str] = Field(default=None, max_length=256)
-    spool_filament_id: Optional[int] = None
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     error: Optional[str] = Field(default=None, max_length=1024)

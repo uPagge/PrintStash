@@ -6,9 +6,9 @@ runtime overrides (DB-backed) on top. See ADR-0002.
 
 from __future__ import annotations
 
-import asyncio
 from enum import StrEnum
 from pathlib import Path
+from threading import RLock
 from typing import Any, Literal
 
 from printstash_core.mesh.preview_profile import ThumbnailSupersample
@@ -24,14 +24,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.host_cpus import default_native_jobs
 from app.core.telemetry_retention import MAX_DAYS, RetentionText
+from app.core.telemetry_sampling import DEFAULT_TELEMETRY_INTERVAL, TelemetryInterval
 
 # ---------------------------------------------------------------------------
 # Shared overlay dict — written by runtime_config, read by ConfigResolver.
-# Protected by _overlay_lock for writes; reads are GIL-safe dict lookups.
+# Readers must never see an empty overlay while a persisted revision loads.
 # ---------------------------------------------------------------------------
 
 _overlay: dict[str, Any] = {}
-_overlay_lock = asyncio.Lock()
+_overlay_lock = RLock()
 
 # The secret shipped in .env.example and the compose defaults. Public knowledge,
 # therefore never usable: ``runtime_config.ensure_jwt_secret`` replaces it with a
@@ -72,8 +73,8 @@ SQLITE_DATABASE_PATH = "db/printstash.sqlite"
 class ProcessRole(StrEnum):
     """What one process of a deployment does (``VAULT_PROCESS_ROLE``).
 
-    ``all`` serves HTTP and runs every Job; ``api`` is the HTTP process of a
-    deployment with workers; ``worker`` runs Jobs and serves nothing.
+    ``all`` serves HTTP and runs every Job; ``api`` serves HTTP in a split
+    deployment. A ``worker`` runs Jobs and serves nothing.
     """
 
     ALL = "all"
@@ -144,6 +145,13 @@ class Settings(BaseSettings):
     s3_root: str = "vault-data"
     s3_presigned_url_expire_seconds: int = Field(default=900, gt=0)
     s3_multipart_threshold_mb: int = Field(default=50, gt=0)
+
+    # An empty camera allowlist disables LAN camera access on hosted vaults.
+    camera_allowed_networks: str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+    energy_allowed_networks: str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+    energy_denied_networks: str = ""
+    energy_ca_pem: str = ""
+    camera_gateway_url: str = ""
 
     db_url: str = Field(default=None, validate_default=True)
     sqlite_synchronous: str = "NORMAL"
@@ -225,6 +233,7 @@ class Settings(BaseSettings):
     api_runs_jobs: bool = True
     analytics_url: SecretStr = SecretStr("")
     analytics_telemetry_enabled: bool = False
+    analytics_telemetry_interval: TelemetryInterval = DEFAULT_TELEMETRY_INTERVAL
     analytics_telemetry_retention: RetentionText | None = None
     analytics_telemetry_retention_days: int = Field(default=90, ge=1, le=MAX_DAYS)
     executor_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -296,6 +305,10 @@ class Settings(BaseSettings):
     jobs_notify_rate_per_minute: int = Field(default=30, ge=1, le=6000)
     jobs_printing_concurrency: int = Field(default=1, ge=1, le=16)
     jobs_maintenance_concurrency: int = Field(default=1, ge=1, le=16)
+    # Short scheduled upkeep (telemetry samples and summaries, Job housekeeping)
+    # has its own lane, so a long scan or backup on the maintenance lane never
+    # holds a sample back.
+    jobs_periodic_concurrency: int = Field(default=1, ge=1, le=16)
     # AI Search: projection and indexing, captions, and sparse expansion each
     # have their own lane, so a slow caption never holds indexing back.
     jobs_search_concurrency: int = Field(default=1, ge=1, le=16)
@@ -551,7 +564,7 @@ class Settings(BaseSettings):
     backup_s3_secret_key: str = ""
 
     app_name: str = "PrintStash"
-    app_version: str = "0.16.0"
+    app_version: str = "0.17.1"
 
     @field_validator("max_render_jobs", mode="before")
     @classmethod
@@ -615,7 +628,8 @@ class ConfigResolver:
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
-        overlay_val = _overlay.get(name)
+        with _overlay_lock:
+            overlay_val = _overlay.get(name)
         if overlay_val is not None:
             return overlay_val
         return getattr(self._frozen, name)
@@ -630,12 +644,12 @@ class ConfigResolver:
 
     @property
     def incoming_dir(self) -> Path:
-        staging = _overlay.get("staging_dir", self._frozen.staging_dir)
+        staging = self.staging_dir
         return staging / "_incoming"
 
     @property
     def max_upload_bytes(self) -> int:
-        max_mb = _overlay.get("max_upload_mb", self._frozen.max_upload_mb)
+        max_mb = self.max_upload_mb
         return max_mb * 1024 * 1024
 
     @property

@@ -1,17 +1,22 @@
 "use client";
 
 import { ReadFailure } from "@/components/read-failure";
-import { knownUiText } from "@/lib/locale";
-
-import { uiText } from "@/lib/locale";
+import { ErrorState } from "@/components/ui/error-state";
+import { spoolmanErrorMessage } from "@/lib/spoolman-failures";
+import { getErrorMessage } from "@/lib/errors";
+import { isMessageKey, knownUiText, uiText } from "@/lib/locale";
 import { useUiLocale } from "@/lib/i18n";
 
-import { useId, useState } from "react";
+import { lazy, Suspense, useId, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, CircleAlert, XCircle } from "lucide-react";
 
 import { createManualPrintJob, getModelPrintJobs, importPrintJobsFromPrinter } from "@/lib/api";
-import { usePrinters, useSpoolmanStatus, useSpools } from "@/lib/queries";
-import { formatCost, formatGrams, timeAgo } from "@/lib/format";
+import { currentPickerStock, usePrinters, useSpoolmanStatus, useSpools } from "@/lib/queries";
+import { useAuth } from "@/lib/auth-context";
+import { formatCost, timeAgo } from "@/lib/format";
+import { chooseSpool, currentSpool, type SpoolChoice } from "@/features/printers/spool-plan";
+import { SpoolPicker } from "@/components/spool-picker";
 import { toast } from "@/lib/toast";
 import type { FailureCategory, FileRead, ModelPrintJobRead } from "@/types";
 import {
@@ -19,7 +24,9 @@ import {
   PrintFailureCategoryField,
 } from "@/components/print-failure-category";
 import { PrintJobReproducibility } from "@/components/print-job-reproducibility";
+import { AttemptHistoryAction } from "@/features/printers/attempts";
 import { PrintJobCost } from "@/components/print-job-cost";
+import { PrintJobSpools } from "@/components/print-job-spools";
 import { printJobArtifactLabel } from "@/lib/print-job-reproducibility";
 
 import { formatPlateEstimate } from "./format-plate-estimate";
@@ -31,6 +38,12 @@ import { FormField } from "@/components/ui/form-field";
 import { Input, inputClasses } from "@/components/ui/input";
 import { OptionPicker } from "@/components/ui/option-picker";
 import { Localized } from "@/components/ui/localized";
+
+const QueueAgain = lazy(() =>
+  import("@/components/fleet-add-job").then((module) => ({
+    default: module.FleetQueueAgainAction,
+  })),
+);
 
 type PrintHistoryMode = "manual" | "auto";
 type RecordOutcome = "completed" | "failed" | "cancelled";
@@ -61,6 +74,14 @@ const OUTCOME_DOT = {
   failed: "bg-destructive",
   cancelled: "bg-warning",
 } satisfies Record<RecordOutcome, string>;
+
+function printJobErrorText(job: ModelPrintJobRead, error: string): string {
+  if (job.source === "manual") return error;
+  const key = `printHistory.error.${error}`;
+  if (isMessageKey(key)) return uiText(key);
+  // Printer history can carry a recorded diagnostic sentence or a stable code.
+  return /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(error) ? getErrorMessage(error) : error;
+}
 
 export function PrintHistorySection({
   jobs,
@@ -101,9 +122,7 @@ export function PrintHistorySection({
   // Manual form state
   const printersQuery = usePrinters();
   const printers = printersQuery.data ?? [];
-  const importPrinters = printers.filter(
-    (printer) => printer.provider === "moonraker" && printer.moonraker_url,
-  );
+  const importPrinters = printers.filter((printer) => printer.capabilities.can_import_history);
   // `null` is "nothing selected"; the empty-string the <select> needs for that is
   // produced at the JSX boundary, so the ids stay numbers everywhere else.
   const [selectedPrinterId, setSelectedPrinterId] = useState<number | null>(null);
@@ -115,7 +134,7 @@ export function PrintHistorySection({
   );
   const selectedRevision = gcodeFiles.find((file) => file.id === selectedFileId);
   const estimatedFilament = selectedRevision?.metadata?.filament_weight_g;
-  const [selectedSpoolId, setSelectedSpoolId] = useState<number | null>(null);
+  const [selectedSpool, setSelectedSpool] = useState<SpoolChoice | null>(null);
   const [jobState, setJobState] = useState<RecordOutcome | null>(initialEntry?.state ?? null);
   const [startedAt, setStartedAt] = useState("");
   const [finishedAt, setFinishedAt] = useState("");
@@ -124,12 +143,19 @@ export function PrintHistorySection({
   const [submitting, setSubmitting] = useState(false);
 
   // Spoolman inventory — only surfaced when the integration is enabled.
-  const spoolmanEnabled = useSpoolmanStatus().data?.enabled ?? false;
-  const spools = useSpools({ enabled: spoolmanEnabled }).data ?? [];
+  const client = useQueryClient();
+  const administrator = useAuth().user?.is_superuser === true;
+  const spoolmanStatus = useSpoolmanStatus({ enabled: administrator });
+  const spoolmanEnabled = administrator && spoolmanStatus.data?.enabled === true;
+  const spoolsQuery = useSpools({ enabled: spoolmanEnabled });
+  const spools = spoolsQuery.data ?? [];
+  const needsSpoolReview = selectedSpool !== null && !currentSpool(selectedSpool, spools);
 
   // Auto mode state
   const [importing, setImporting] = useState(false);
-  const [importResults, setImportResults] = useState<{ filename: string; imported: boolean }[]>([]);
+  const [importResults, setImportResults] = useState<
+    { filename: string; startTime: number | null; imported: boolean }[]
+  >([]);
   const [importDone, setImportDone] = useState(false);
 
   function openAdd() {
@@ -139,7 +165,7 @@ export function PrintHistorySection({
     setAdhocPrinter(false);
     setAdhocPrinterName("");
     setSelectedFileId(revisionFilter ?? gcodeFiles[0]?.id ?? null);
-    setSelectedSpoolId(null);
+    setSelectedSpool(null);
     setJobState(null);
     setStartedAt("");
     setFinishedAt("");
@@ -162,7 +188,9 @@ export function PrintHistorySection({
         ? uiText("Choose revision")
         : !manualPrinterReady
           ? uiText("Choose the printer that ran it.")
-          : null;
+          : needsSpoolReview
+            ? uiText("spoolman.selection.footer")
+            : null;
 
   function closeRecord() {
     setShowAdd(false);
@@ -171,22 +199,17 @@ export function PrintHistorySection({
 
   async function submitManual() {
     if (submitting || blockedReason !== null || jobState === null || !selectedFileId) return;
+    if (selectedSpool && !currentSpool(selectedSpool, currentPickerStock(client) ?? [])) return;
     setSubmitting(true);
     try {
-      const spool =
-        selectedSpoolId !== null ? spools.find((s) => s.id === selectedSpoolId) : undefined;
       const job = await createManualPrintJob(modelId, {
         printer_id: adhocPrinter ? null : selectedPrinterId,
         printer_name: adhocPrinter ? adhocPrinterName.trim() : null,
         file_id: selectedFileId,
         state: jobState,
-        spool_id: selectedSpoolId,
-        spool_name: spool
-          ? spool.filament_name ||
-            spool.name ||
-            uiText("Spool {value1}", { value1: String(spool.id) })
-          : null,
-        spool_filament_id: spool ? spool.filament_id : null,
+        spool_id: selectedSpool?.spool_id ?? null,
+        spool_name: selectedSpool?.spool_name ?? null,
+        spool_filament_id: selectedSpool?.spool_filament_id ?? null,
         started_at: startedAt || null,
         finished_at: finishedAt || null,
         error: jobState === "completed" ? null : jobError.trim() || null,
@@ -215,7 +238,13 @@ export function PrintHistorySection({
     setImportDone(false);
     try {
       const results = await importPrintJobsFromPrinter(modelId, selectedPrinterId);
-      setImportResults(results.map((r) => ({ filename: r.filename, imported: r.imported })));
+      setImportResults(
+        results.map((r) => ({
+          filename: r.filename,
+          startTime: r.start_time ?? null,
+          imported: r.imported,
+        })),
+      );
       setImportDone(true);
       const imported = results.filter((r) => r.imported).length;
       if (imported > 0) {
@@ -242,12 +271,12 @@ export function PrintHistorySection({
       <section>
         {showHistory && (
           <>
-            <div className="flex h-8 items-center justify-between gap-3 px-0.5">
+            <div className="flex min-h-8 flex-wrap items-center justify-between gap-3 px-0.5">
               <h2 className="text-sm font-medium text-muted-foreground">
                 {uiText("Print history")} · {visibleJobs.length}
               </h2>
               {gcodeFiles.length > 0 ? (
-                <div className="flex gap-1.5">
+                <div className="flex flex-wrap gap-1.5">
                   <Button
                     size="sm"
                     variant="ghost"
@@ -480,33 +509,45 @@ export function PrintHistorySection({
                     {uiText("G-code estimate")}
                   </p>
                 )}
-                {spoolmanEnabled && spools.length > 0 && (
-                  <OptionPicker<number | "none">
-                    label={`${uiText("Spool")} ${uiText("(optional)")}`}
-                    value={selectedSpoolId ?? "none"}
-                    onChange={(value) => setSelectedSpoolId(value === "none" ? null : value)}
-                    options={[
-                      { value: "none", label: uiText("No spool") },
-                      ...spools.map((spool) => ({
-                        value: spool.id,
-                        label:
-                          spool.filament_name ||
-                          spool.name ||
-                          uiText("Spool {value1}", { value1: String(spool.id) }),
-                        description: [
-                          spool.vendor_name,
-                          spool.remaining_weight != null
-                            ? uiText(" ({value1} left)", {
-                                value1: formatGrams(spool.remaining_weight),
-                              })
-                            : null,
-                        ]
-                          .filter(Boolean)
-                          .join(" · "),
-                      })),
-                    ]}
+                {spoolmanEnabled && spoolsQuery.isError && (
+                  <ErrorState
+                    title={uiText("Couldn't load Spoolman spools.")}
+                    message={spoolmanErrorMessage(spoolsQuery.error)}
+                    retryLabel={uiText("Retry")}
+                    onRetry={() => void spoolsQuery.refetch()}
+                    retrying={spoolsQuery.isFetching}
                   />
                 )}
+                {spoolmanEnabled && spools.length > 0 && (
+                  <SpoolPicker
+                    label={`${uiText("Spool")} ${uiText("(optional)")}`}
+                    inventory={spools}
+                    value={selectedSpool?.spool_id ?? null}
+                    selectionChanged={needsSpoolReview}
+                    onChange={(value) => {
+                      const choice =
+                        value === null ? null : spools.find((spool) => spool.id === value);
+                      if (choice !== undefined)
+                        setSelectedSpool(choice ? chooseSpool(choice) : null);
+                    }}
+                    disabled={submitting}
+                  />
+                )}
+                {needsSpoolReview &&
+                  (spools.length ? (
+                    <p role="status" className="text-sm text-muted-foreground">
+                      {uiText("spoolman.selection.required")}
+                    </p>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setSelectedSpool(null)}
+                    >
+                      {uiText("spoolman.selection.clear")}
+                    </Button>
+                  ))}
                 {(jobState === "failed" || jobState === "cancelled") && (
                   <div>
                     <label className="mb-1.5 block text-sm font-medium" htmlFor={`${formId}-8`}>
@@ -541,7 +582,7 @@ export function PrintHistorySection({
               <div className="space-y-2">
                 <p className="text-xs text-on-surface-variant">
                   {uiText(
-                    "Fetch recent print history from a Moonraker printer and import jobs matching this model's G-code files.",
+                    "Read the print history a printer keeps and import the runs of this model's G-code files.",
                   )}
                 </p>
                 {printersQuery.isPending ? (
@@ -556,7 +597,7 @@ export function PrintHistorySection({
                 ) : importPrinters.length === 0 ? (
                   <div className="space-y-3 border-t border-border pt-3">
                     <p className="text-sm">
-                      {uiText("No Moonraker printer is available to import history.")}
+                      {uiText("No printer that keeps a print history is available.")}
                     </p>
                     <Button variant="outline" size="sm" onClick={openAdd}>
                       {uiText("Add record manually")}
@@ -582,7 +623,10 @@ export function PrintHistorySection({
                 {importDone && importResults.length > 0 && (
                   <div className="space-y-1">
                     {importResults.map((r) => (
-                      <div key={r.filename} className="flex items-center gap-2 text-xs">
+                      <div
+                        key={`${r.filename}:${r.startTime ?? ""}`}
+                        className="flex items-center gap-2 text-xs"
+                      >
                         {r.imported ? (
                           <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
                         ) : (
@@ -632,6 +676,7 @@ export function PrintHistorySection({
             ) : (
               visibleJobs.map((job) => {
                 const revision = gcodeFiles.find((file) => file.id === job.file_id);
+                const printer = printers.find((candidate) => candidate.id === job.printer_id);
                 const present = PRINT_JOB_PRESENTATION[job.state];
                 const outcomeDot =
                   job.state === "completed" || job.state === "failed" || job.state === "cancelled"
@@ -640,13 +685,13 @@ export function PrintHistorySection({
                 return (
                   <article
                     key={job.id}
-                    className="flex items-start gap-3 border-t border-border px-3.5 py-3 text-sm first:border-t-0"
+                    className="flex flex-wrap items-start gap-3 border-t border-border px-3.5 py-3 text-sm first:border-t-0"
                   >
                     <Badge variant="outline" className="min-w-24 gap-1.5 text-sm">
                       <span aria-hidden className={`size-2 shrink-0 rounded-full ${outcomeDot}`} />
                       {job.state === "completed" ? uiText("Success") : present.label}
                     </Badge>
-                    <div className="flex min-w-0 flex-1 flex-col gap-1">
+                    <div className="flex min-w-0 flex-1 basis-52 flex-col gap-1 wrap-anywhere">
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
                         <span className="break-words">
                           {job.source === "external"
@@ -657,15 +702,23 @@ export function PrintHistorySection({
                           {" · "}
                           {job.printer_name}
                         </span>
-                        {revision && onOpenRevision && (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => onOpenRevision(revision.id)}
-                          >
-                            {uiText("modelDetail.viewRevision")}
-                          </Button>
-                        )}
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <AttemptHistoryAction jobId={job.id} />
+                          {printer && (
+                            <Suspense fallback={null}>
+                              <QueueAgain job={{ ...job, model_id: modelId }} printer={printer} />
+                            </Suspense>
+                          )}
+                          {revision && onOpenRevision && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => onOpenRevision(revision.id)}
+                            >
+                              {uiText("modelDetail.viewRevision")}
+                            </Button>
+                          )}
+                        </span>
                       </div>
                       <p className="text-sm text-muted-foreground tabular-nums">
                         {timeAgo(job.finished_at ?? job.started_at ?? job.created_at)}
@@ -691,11 +744,7 @@ export function PrintHistorySection({
                         presentation="history"
                       />
                       {job.production_cost && <PrintJobCost cost={job.production_cost} />}
-                      {job.spool_name && (
-                        <p className="text-sm text-muted-foreground">
-                          {uiText("spool · {value1}", { value1: String(job.spool_name ?? "") })}
-                        </p>
-                      )}
+                      <PrintJobSpools planned={job.planned_spools} reported={job.reported_spools} />
                       {job.failure_category && (
                         <PrintFailureCategoryControl
                           jobId={job.id}
@@ -703,7 +752,11 @@ export function PrintHistorySection({
                           onSaved={onCategorySaved}
                         />
                       )}
-                      {job.error && <p className="break-words text-sm text-error">{job.error}</p>}
+                      {job.error && (
+                        <p className="break-words text-sm text-error">
+                          {printJobErrorText(job, job.error)}
+                        </p>
+                      )}
                     </div>
                   </article>
                 );

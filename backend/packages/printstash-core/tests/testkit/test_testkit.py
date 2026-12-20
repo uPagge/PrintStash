@@ -26,6 +26,8 @@ transport would defeat their whole purpose.
 
 from __future__ import annotations
 
+from fastapi.testclient import TestClient
+
 from printstash_core_testkit import (
     COMPLETE,
     PAUSED,
@@ -36,6 +38,7 @@ from printstash_core_testkit import (
     start_server,
 )
 from printstash_core_testkit.mock_octoprint import create_app as create_octoprint_app
+from printstash_core_testkit.mock_printer import MockState, create_app
 
 
 def _sim(now: list[float]) -> PrintSim:
@@ -131,6 +134,48 @@ class TestPrintSim:
         now[0] = 20.0
 
         assert sim.state == PRINTING
+
+
+class TestMoonrakerFiles:
+    def test_download_returns_uploaded_bytes(self) -> None:
+        app, _ = create_app()
+        content = b"; revision B\r\nG28\n"
+        with TestClient(app) as client:
+            client.post(
+                "/server/files/upload", files={"file": ("part.gcode", content)}
+            ).raise_for_status()
+
+            response = client.get("/server/files/gcodes/part.gcode")
+
+            assert response.status_code == 200
+            assert response.content == content
+
+    def test_deleted_upload_is_unavailable(self) -> None:
+        app, _ = create_app()
+        path = "/server/files/gcodes/part.gcode"
+        with TestClient(app) as client:
+            client.post(
+                "/server/files/upload", files={"file": ("part.gcode", b"G28")}
+            ).raise_for_status()
+            client.delete(path).raise_for_status()
+
+            assert client.get(path).status_code == 404
+
+
+class TestMoonrakerHistory:
+    def test_reports_when_a_completed_run_started(self) -> None:
+        now = [10.0]
+        state = MockState(total_mm=100.0, total_seconds=20.0, print_seconds=10.0)
+        state.sim = _sim(now)
+        state.start("part.gcode")
+
+        now[0] = 30.0
+        state.status()
+
+        [run] = state.history
+        assert run["filename"] == "part.gcode"
+        assert run["status"] == "completed"
+        assert run["start_time"] <= run["end_time"]
 
 
 class TestRecorder:

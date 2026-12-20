@@ -596,6 +596,49 @@ class TestListForUser:
 
         assert [job.job_id for job in listed] == [active.id, done[0].id, done[1].id]
 
+    def test_tied_finish_times_break_by_job_id_at_the_tail_boundary(
+        self, store: JobStore, owner: User, make_job
+    ) -> None:
+        tied = utcnow()
+        # Seed in ascending id order so insertion order cannot pass for the
+        # unique tiebreak the tail promises.
+        done = [
+            make_job(
+                owner=owner,
+                state=JobState.COMPLETED,
+                updated_at=tied,
+                id=f"job-tie-{index}",
+            )
+            for index in range(4)
+        ]
+
+        listed = store.list_for_user(owner.id, terminal_limit=2)  # type: ignore[arg-type]
+
+        assert [job.job_id for job in listed] == [done[3].id, done[2].id]
+
+    def test_tied_tail_summaries_cover_exactly_the_listed_jobs(
+        self, store: JobStore, owner: User, make_job
+    ) -> None:
+        tied = utcnow()
+        for index in range(4):
+            make_job(
+                owner=owner,
+                state=JobState.COMPLETED,
+                updated_at=tied,
+                id=f"job-summary-{index}",
+            )
+        summarized: list[set[str]] = []
+
+        def capture(session, statuses, selected) -> None:
+            summarized.append(set(session.exec(selected).all()))
+
+        with patch(
+            "app.modules.ingestion.staging_views.attach_summaries", side_effect=capture
+        ):
+            listed = store.list_for_user(owner.id, terminal_limit=2)  # type: ignore[arg-type]
+
+        assert summarized == [{job.job_id for job in listed}]
+
     def test_an_interrupted_job_is_listed_as_active(
         self, store: JobStore, owner: User, make_job
     ) -> None:
@@ -657,12 +700,25 @@ class TestFailed:
 
         assert [job.job_id for job in store.failed()] == [newer.id, older.id]
 
+    def test_tied_failures_break_by_job_id_at_the_limit(
+        self, store: JobStore, make_job
+    ) -> None:
+        tied = utcnow()
+        # Ascending ids, so insertion order cannot pass for the tiebreak.
+        failed = [
+            make_job(state=JobState.FAILED, updated_at=tied, id=f"job-failed-{index}")
+            for index in range(4)
+        ]
+
+        listed = store.failed(limit=2)
+
+        assert [job.job_id for job in listed] == [failed[3].id, failed[2].id]
+
     def test_is_bounded(self, store: JobStore, make_job) -> None:
         for _ in range(3):
             make_job(state=JobState.FAILED)
 
         assert len(store.failed(limit=2)) == 2
-
 
     def test_resolves_a_failed_derivative_to_its_artifact(
         self, store: JobStore, make_job, make_model, make_file
@@ -907,6 +963,29 @@ class TestPrune:
             select(Job.id).where(Job.owner_user_id == owner.id)
         ).all()
         assert set(kept) == {job.id for job in jobs[:10]}
+
+    def test_tied_update_times_keep_the_highest_job_ids(
+        self, store: JobStore, owner: User, make_job, db_session: Session
+    ) -> None:
+        _overlay["jobs_retention_per_user"] = 2
+        tied = utcnow()
+        jobs = [
+            make_job(
+                owner=owner,
+                state=JobState.COMPLETED,
+                updated_at=tied,
+                id=f"job-keep-{index}",
+            )
+            for index in range(4)
+        ]
+
+        assert store.prune(now=tied) == 2
+
+        db_session.expire_all()
+        kept = db_session.exec(
+            select(Job.id).where(Job.owner_user_id == owner.id)
+        ).all()
+        assert set(kept) == {jobs[2].id, jobs[3].id}
 
     def test_the_cap_never_drops_an_active_job(
         self, store: JobStore, owner: User, make_job, db_session: Session
@@ -1428,7 +1507,79 @@ class TestActiveJobQueryPlans:
 
 
 class TestOwnsExecution:
-    """A step asks whether its attempt still holds the Job, without locking it."""
+    """Check execution authority before a read or a fenced publication."""
+
+    def test_locks_only_the_execution_fields_for_the_current_attempt(
+        self, db_session, make_job
+    ):
+        from tests._statements import StatementLog
+
+        job = self._running(make_job)
+        job_id = job.id
+        db_session.expunge(job)
+        with StatementLog().recording() as recorded:
+            assert JobStore.owns_execution(
+                db_session,
+                job_id,
+                epoch="epoch-a",
+                attempt=2,
+                state=JobState.RUNNING,
+                for_update=True,
+            )
+
+        sql = [s.sql.lower() for s in recorded.statements]
+        assert sql[0] == "begin immediate"
+        assert len(sql) == 2 and "from jobs" in sql[1]
+        assert "status_json" not in sql[1]
+        assert db_session.connection().connection.driver_connection.in_transaction
+        assert not any(isinstance(row, Job) for row in db_session.identity_map.values())
+
+    @pytest.mark.parametrize("stale", ["missing", "epoch", "attempt", "state"])
+    def test_checks_locked_ownership_against_the_current_row(
+        self, db_session, make_job, stale
+    ):
+        job = self._running(make_job)
+        assert not JobStore.owns_execution(
+            db_session,
+            "absent" if stale == "missing" else job.id,
+            epoch="replaced" if stale == "epoch" else "epoch-a",
+            attempt=1 if stale == "attempt" else 2,
+            state=JobState.QUEUED if stale == "state" else JobState.RUNNING,
+            for_update=True,
+        )
+        assert db_session.connection().connection.driver_connection.in_transaction
+
+    def test_locks_fresh_state_after_an_earlier_unlocked_read(
+        self, db_session, make_job
+    ):
+        job = self._running(make_job)
+        job_id = job.id
+        assert JobStore.owns_execution(
+            db_session, job_id, epoch="epoch-a", attempt=2, state=JobState.RUNNING
+        )
+        with Session(db_session.get_bind()) as writer:
+            other = writer.get(Job, job_id)
+            assert other is not None
+            other.execution_epoch = other.submitted_epoch = "epoch-b"
+            writer.commit()
+
+        assert job.execution_epoch == "epoch-a"
+        assert not JobStore.owns_execution(
+            db_session,
+            job_id,
+            epoch="epoch-a",
+            attempt=2,
+            state=JobState.RUNNING,
+            for_update=True,
+        )
+        assert JobStore.owns_execution(
+            db_session,
+            job_id,
+            epoch="epoch-b",
+            attempt=2,
+            state=JobState.RUNNING,
+            for_update=True,
+        )
 
     def _running(self, make_job) -> Job:
         return make_job(state=JobState.RUNNING, attempts=2, execution_epoch="epoch-a")

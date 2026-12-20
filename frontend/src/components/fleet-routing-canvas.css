@@ -17,6 +17,7 @@
   align-items: center;
 }
 .routing-map-title {
+  flex-wrap: wrap;
   justify-content: space-between;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
@@ -40,6 +41,11 @@
 .routing-map-actions button[aria-pressed="true"] {
   background: var(--card);
   box-shadow: 0 1px 3px color-mix(in srgb, var(--foreground) 15%, transparent);
+}
+@media (width < 64rem), (pointer: coarse) {
+  .routing-map-actions button {
+    min-height: 2.75rem;
+  }
 }
 .routing-grid {
   display: grid;
@@ -214,16 +220,12 @@
 .routing-link-selected .react-flow__edge-path {
   stroke-width: 4;
 }
+/* A print lasts hours, so its route and station are marked without motion. The
+   dash alone separates this route from an assigned one: keep it in every mode. */
 .routing-link-printing .react-flow__edge-path {
   stroke: var(--primary);
   stroke-width: 2.4;
   stroke-dasharray: 9 7;
-  animation: routing-flow 0.9s linear infinite;
-}
-@keyframes routing-flow {
-  to {
-    stroke-dashoffset: -16;
-  }
 }
 .routing-station[data-printing="true"]::after {
   content: "";
@@ -232,16 +234,6 @@
   border: 1.5px solid var(--primary);
   border-radius: inherit;
   pointer-events: none;
-  animation: routing-print-pulse 2.4s ease-in-out infinite;
-}
-@keyframes routing-print-pulse {
-  0%,
-  100% {
-    opacity: 0;
-  }
-  50% {
-    opacity: 0.85;
-  }
 }
 .routing-camera,
 .routing-pager {
@@ -336,9 +328,9 @@
   font-size: 12px;
   border-top: 1px solid var(--border);
 }
-@media (max-width: 850px) {
+@container page (max-width: 850px) {
   .routing-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .routing-inspector {
     border-left: 0;
@@ -355,20 +347,13 @@
   }
   .routing-key {
     display: flex;
+    flex-wrap: wrap;
     gap: 14px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
   .routing-station {
     transition: none;
-  }
-  .routing-link-printing .react-flow__edge-path {
-    animation: none;
-    stroke-dasharray: none;
-  }
-  .routing-station[data-printing="true"]::after {
-    animation: none;
-    opacity: 0.6;
   }
 }
 
@@ -468,4 +453,61 @@
 }
 .routing-stage .react-flow__attribution a {
   color: var(--muted-foreground);
+}
+
+.routing-scroll,
+.routing-canvas {
+  height: 100%;
+}
+
+/* The compact diagram grows down the page. Zoom enlarges the scrollable
+   canvas, so the first and last station stay reachable without drag panning. */
+.routing-stage:not([data-layout="wide"]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  height: auto;
+  gap: 8px;
+  padding-top: 12px;
+}
+
+.routing-stage:not([data-layout="wide"]) .routing-scroll {
+  order: 2;
+  width: 100%;
+  height: auto;
+  overflow: auto;
+}
+
+.routing-stage:not([data-layout="wide"]) .react-flow__pane {
+  touch-action: auto;
+}
+
+.routing-stage:not([data-layout="wide"]) .routing-station {
+  width: 100%;
+}
+
+.routing-stage:not([data-layout="wide"]) .routing-station-copy strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.routing-stage:not([data-layout="wide"]) :is(.routing-camera, .routing-pager, .routing-key) {
+  position: static;
+  margin-inline: 12px;
+}
+
+.routing-stage:not([data-layout="wide"]) .routing-key {
+  order: 1;
+  width: 100%;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.routing-stage:not([data-layout="wide"]) :is(.routing-camera, .routing-pager) button {
+  width: 44px;
+  height: 44px;
 }

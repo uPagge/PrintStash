@@ -1,9 +1,11 @@
 """Store the embedded telemetry ledger in calendar-month partitions."""
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime
+from itertools import batched
 
+from app.core.telemetry_sampling import LEGACY_SAMPLE_SECONDS
 from app.modules.analytics.layout import (
     TELEMETRY_LEDGER,
     TELEMETRY_TARGET_COLUMNS,
@@ -14,7 +16,18 @@ _RAW = "printer_telemetry"
 _TEMPLATE = "printer_telemetry_schema"
 _LEGACY = "printer_telemetry_unpartitioned"
 _COLUMNS = ", ".join(column.name for column in TELEMETRY_LEDGER)
-_PLACEHOLDERS = ", ".join("?" for _ in TELEMETRY_LEDGER)
+_ROW = "(" + ", ".join("?" for _ in TELEMETRY_LEDGER) + ")"
+# A live fleet usually fits in one statement. Bound the number of parameters
+# for large restores without splitting the enclosing transaction.
+_INSERT_ROWS = 128
+
+
+# Columns added to the ledger after its first release, with their types. A
+# partition written before one was added gains it as NULL on the next write.
+_ADDED_COLUMNS = {
+    **{column: "DOUBLE" for column in TELEMETRY_TARGET_COLUMNS},
+    "cadence_seconds": "INTEGER",
+}
 
 
 def has_telemetry_target(engine, table: str, column: str = "nozzle_target_c") -> bool:
@@ -28,15 +41,37 @@ def has_telemetry_target(engine, table: str, column: str = "nozzle_target_c") ->
     )
 
 
+def _missing_columns(engine, table: str) -> list[str]:
+    present = {
+        name
+        for (name,) in engine.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'main' AND table_name = ?",
+            [table],
+        ).fetchall()
+    }
+    return [column for column in _ADDED_COLUMNS if column not in present]
+
+
 def ledger_projection(engine, table: str) -> str:
-    if has_telemetry_target(engine, table):
-        return _COLUMNS
+    missing = _missing_columns(engine, table)
     return ", ".join(
-        f"NULL::DOUBLE AS {column.name}"
-        if column.name in TELEMETRY_TARGET_COLUMNS
+        f"NULL::{_ADDED_COLUMNS[column.name]} AS {column.name}"
+        if column.name in missing
         else column.name
         for column in TELEMETRY_LEDGER
     )
+
+
+def sample_seconds(engine, alias: str = "") -> str:
+    """SQL for how long each ledger row covers, for rows of any age.
+
+    A ledger no write has touched since the upgrade has no interval column
+    yet; every row in it was sampled every 5 seconds.
+    """
+    if has_telemetry_target(engine, _RAW, "cadence_seconds"):
+        return f"coalesce({alias}cadence_seconds, {LEGACY_SAMPLE_SECONDS})"
+    return str(LEGACY_SAMPLE_SECONDS)
 
 
 def _month_table(at: datetime) -> str:
@@ -88,11 +123,15 @@ def ensure_duckdb_ledger(engine) -> None:
         [_RAW],
     ).fetchone()
     if kind is not None and kind[0] == "VIEW":
-        if not has_telemetry_target(engine, _TEMPLATE):
+        missing = _missing_columns(engine, _TEMPLATE)
+        if missing:
             partitions = _partitions(engine)
             for table in sorted(partitions | {_TEMPLATE}):
-                for column in TELEMETRY_TARGET_COLUMNS:
-                    engine.execute(f"ALTER TABLE {table} ADD COLUMN {column} DOUBLE")
+                for column in missing:
+                    engine.execute(
+                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS "
+                        f"{column} {_ADDED_COLUMNS[column]}"
+                    )
             _replace_view(engine, partitions)
         return
     _create_partition(engine, _TEMPLATE)
@@ -126,12 +165,41 @@ def insert_duckdb_records(engine, records: Sequence[tuple]) -> None:
     for table, rows in grouped.items():
         if table in new:
             _create_partition(engine, table)
-        engine.executemany(
-            f"INSERT INTO {table} ({_COLUMNS}) VALUES ({_PLACEHOLDERS}) ON CONFLICT DO NOTHING",
-            sorted(rows, key=lambda row: (row[0], row[1])),
-        )
+        ordered = sorted(rows, key=lambda row: (row[0], row[1]))
+        for batch in batched(ordered, _INSERT_ROWS, strict=False):
+            # Replays of the same key must keep the first reading, including
+            # when a batch contains two different values for that key.
+            if len({row[:2] for row in batch}) != len(batch):
+                engine.executemany(
+                    f"INSERT INTO {table} ({_COLUMNS}) VALUES {_ROW} ON CONFLICT DO NOTHING",
+                    batch,
+                )
+                continue
+            placeholders = ", ".join([_ROW] * len(batch))
+            engine.execute(
+                f"INSERT INTO {table} ({_COLUMNS}) VALUES {placeholders} ON CONFLICT DO NOTHING",
+                [value for row in batch for value in row],
+            )
     if new:
         _replace_view(engine, partitions | new)
+
+
+def rollup_batches(
+    keys: set[tuple[int, datetime]], *, retained_through: datetime | None
+) -> Iterator[list[tuple[int, datetime]]]:
+    """Keep the retention boundary separate from the new readings.
+
+    DuckDB can skip partitions outside a join's time range. Joining both
+    ends at once can read the entire history to refresh just two buckets.
+    Partition the final set so a late reading is still applied exactly once.
+    """
+    if retained_through is not None:
+        retained = {key for key in keys if key[1] <= retained_through}
+        if retained:
+            yield sorted(retained)
+            keys = keys - retained
+    if keys:
+        yield sorted(keys)
 
 
 def prune_duckdb_records(engine, cutoff: datetime) -> None:
