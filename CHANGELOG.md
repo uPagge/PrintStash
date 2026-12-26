@@ -28,6 +28,7 @@ upgrading.** See the [DuckDB upgrade guide](UPGRADE.md#switching-from-clickhouse
 
 ### Fixed
 
+- Keep pending imports usable after a filesystem remount changes the device number of an unchanged staged file.
 - Collections with different names can be moved to the same parent even when their names produce the same internal URL segment.
 - Exclude prints from Statistics while their printer, Model, Artifact, or collection is in Trash. Restoring those records restores their contribution to the totals.
 

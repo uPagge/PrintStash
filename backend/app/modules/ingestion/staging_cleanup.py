@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import stat
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import or_
+from sqlalchemy import or_, update
 from sqlmodel import Session, col, select
 
 from app.core.time import utcnow
@@ -29,6 +31,100 @@ from .staging_leases import (
     _quarantine_entry_path,
     _quarantine_owned_file,
 )
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        stat.S_IFMT(info.st_mode),
+        info.st_dev,
+        info.st_ino,
+        info.st_ctime_ns,
+        info.st_size,
+    )
+
+
+def _remounted_device(
+    lease: StagingLease, root: Path, canonical_root: Path
+) -> int | None:
+    path = Path(lease.path)
+    if not path.is_relative_to(root):
+        return None
+    try:
+        current = path.lstat()
+        if current.st_dev == lease.device:
+            return None
+        expected = (
+            stat.S_IFREG,
+            current.st_dev,
+            lease.inode,
+            lease.ctime_ns,
+            lease.size_bytes,
+        )
+        if _file_identity(current) != expected:
+            return None
+        canonical_path = canonical_root / path.relative_to(root)
+        if path.resolve(strict=True) != canonical_path:
+            return None
+        fd = os.open(canonical_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            if _file_identity(os.fstat(source.fileno())) != expected:
+                return None
+            if hashlib.file_digest(source, "sha256").hexdigest() != lease.sha256:
+                return None
+            if (
+                _file_identity(os.fstat(source.fileno())) != expected
+                or _file_identity(path.lstat()) != expected
+            ):
+                return None
+        return current.st_dev
+    except OSError:
+        return None
+
+
+def reconcile_remounted_staging(session: Session, *, staging_dir: Path) -> int:
+    """Refresh complete local receipts before startup recovery reads or releases them.
+
+    A remount can change the kernel device number without changing the stored
+    file. Recheck the digest before refreshing that number. Capture-slot and
+    provider receipts have their own ownership evidence and are left alone.
+    """
+    root = staging_dir.absolute()
+    canonical_root = root.resolve()
+    leases = session.exec(
+        select(StagingLease).where(
+            col(StagingLease.expires_at) > utcnow(),
+            col(StagingLease.device).is_not(None),
+            col(StagingLease.capture_upload_slot_origin_id).is_(None),
+            col(StagingLease.receipt_json).is_(None),
+            or_(
+                col(StagingLease.inbox_item_id).is_not(None),
+                col(StagingLease.job_id).is_not(None),
+            ),
+        )
+    ).all()
+    repaired = 0
+    for lease in leases:
+        device = _remounted_device(lease, root, canonical_root)
+        if device is None:
+            continue
+        refreshed = session.execute(
+            update(StagingLease)
+            .where(
+                col(StagingLease.id) == lease.id,
+                col(StagingLease.path) == lease.path,
+                col(StagingLease.device) == lease.device,
+                col(StagingLease.inode) == lease.inode,
+                col(StagingLease.ctime_ns) == lease.ctime_ns,
+                col(StagingLease.size_bytes) == lease.size_bytes,
+                col(StagingLease.sha256) == lease.sha256,
+                col(StagingLease.receipt_json).is_(None),
+            )
+            .values(device=device)
+            .returning(col(StagingLease.id))
+        ).scalar_one_or_none()
+        if refreshed is not None:
+            repaired += 1
+    return repaired
 
 
 def release_lease(session: Session, lease: StagingLease) -> bool:

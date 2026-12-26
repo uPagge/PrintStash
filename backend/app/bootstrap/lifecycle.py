@@ -187,6 +187,18 @@ def _prepare_storage_for_startup(
     from app.modules.ingestion.inbox import reconcile_interrupted_items
 
     if recover_publications and backend.backend_name != "unavailable":
+        from app.modules.ingestion.staging_cleanup import reconcile_remounted_staging
+
+        with get_session_factory().scoped_session() as session:
+            remounted = reconcile_remounted_staging(
+                session, staging_dir=settings.staging_dir
+            )
+            session.commit()
+        if remounted:
+            logger.info(
+                "refreshed %d staged file receipt(s) after a remount", remounted
+            )
+
         interrupted_imports = reconcile_interrupted_items()
         if interrupted_imports:
             logger.warning(

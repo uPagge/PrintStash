@@ -60,6 +60,29 @@ def staged_input(db_session, make_ingest_request, make_user, tmp_path):
 
 
 class TestStagingCleanup:
+    def test_remount_recovers_job_input(self, staged_input, db_session):
+        request, path, lease = staged_input
+        assert lease.device is not None
+        lease.device += 1
+        db_session.commit()
+
+        assert (
+            staging_cleanup.reconcile_remounted_staging(
+                db_session, staging_dir=path.parent
+            )
+            == 1
+        )
+        db_session.commit()
+
+        with staging_leases.open_job_input(db_session, request.job_id) as actual:
+            assert actual.read_bytes() == b"original retry input"
+        assert (
+            staging_cleanup.reconcile_remounted_staging(
+                db_session, staging_dir=path.parent
+            )
+            == 0
+        )
+
     def test_release_preserves_a_replacement_file(self, staged_input, db_session):
         request, path, lease = staged_input
         path.unlink()
