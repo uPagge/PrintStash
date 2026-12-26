@@ -203,6 +203,54 @@ class TestUploadSlotCapture:
         assert db_session.get(File, artifact.id) is not None
 
 
+class TestRemountedStaging:
+    @pytest.mark.parametrize(
+        "scenario", ["intact", "different-digest", "replacement", "worker"]
+    )
+    def test_dismiss_after_startup_on_remounted_staging(
+        self,
+        client: TestClient,
+        db_session: Session,
+        make_user,
+        headers_for,
+        scenario: str,
+    ) -> None:
+        from app.bootstrap.lifecycle import _prepare_storage_for_startup
+
+        owner = make_user("dismiss-remounted-staging")
+        row = _browser_capture(db_session, owner)
+        assert row.id is not None and row.staging_key is not None
+        item_id, path = row.id, Path(row.staging_key)
+        lease = _lease_for_item(db_session, item_id)
+        assert lease.device is not None
+        lease.device += 1
+        if scenario == "different-digest":
+            lease.sha256 = "0" * 64
+        if scenario == "replacement":
+            path.rename(path.with_suffix(".original"))
+            path.write_bytes(b"staged-widget")
+        db_session.add(lease)
+        db_session.commit()
+
+        _prepare_storage_for_startup(recover_publications=scenario != "worker")
+        response = client.delete(f"/api/v1/inbox/{item_id}", headers=headers_for(owner))
+
+        db_session.expire_all()
+        retained = db_session.get(InboxItem, item_id)
+        assert retained is not None
+        if scenario == "intact":
+            assert response.status_code == 204, response.text
+            assert retained.state == InboxItemState.DISMISSED
+            assert _leases_for_item(db_session, item_id) == []
+            assert not path.exists()
+        else:
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"] == "staging_cleanup_failed"
+            assert retained.state == InboxItemState.REVIEW
+            assert _lease_for_item(db_session, item_id).device != path.stat().st_dev
+            assert path.read_bytes() == b"staged-widget"
+
+
 class TestStagingAlreadyGone:
     def test_dismisses_an_item_whose_staged_file_vanished(
         self, client: TestClient, db_session: Session, make_user, headers_for
