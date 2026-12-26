@@ -18,6 +18,8 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.db.admission import require as require_database_connection_admission
+from app.db.integer_range import refuse_unstorable_integers
+from app.db.sqlite_writers import coordinate_sqlite_writers
 from app.db.url import normalize_async_database_url, normalize_database_url
 
 logger = get_logger(__name__)
@@ -76,6 +78,7 @@ _engine: Engine = create_engine(
 
 if _normalized_db_url.startswith("sqlite"):
     event.listen(_engine, "connect", _set_sqlite_pragmas)
+    coordinate_sqlite_writers(_engine, settings.sqlite_busy_timeout_ms)
 
 
 class AsyncDatabaseCapabilityError(RuntimeError):
@@ -110,6 +113,7 @@ class AsyncSessionFactory(Protocol):
 
 class SQLAlchemyAsyncSessionFactory:
     def __init__(self, engine: AsyncEngine) -> None:
+        refuse_unstorable_integers(engine.sync_engine)
         self._engine = engine
         self._session_maker = async_sessionmaker(
             bind=engine,
@@ -167,6 +171,7 @@ class SQLiteSessionFactory:
     """Default production adapter: SQLModel sessions from the module-level engine."""
 
     def __init__(self, engine: Engine) -> None:
+        refuse_unstorable_integers(engine)
         self._engine = engine
 
     def session(self) -> Session:
@@ -245,6 +250,30 @@ def init_db(engine: Engine | None = None) -> None:
     SQLModel.metadata.create_all(eng)
 
 
+def ensure_sentinel_version(session: Session, model) -> int:
+    """The Design Version holding the external-print sentinel File.
+
+    The sentinel Model is never shown in the library; its one version exists
+    only because every File belongs to a Design Version.
+    """
+    from app.db.models import DesignVersion, DesignVersionOrigin
+
+    assert model.id is not None
+    if model.active_design_version_id is not None:
+        return model.active_design_version_id
+    version = DesignVersion(
+        model_id=model.id, number=1, origin=DesignVersionOrigin.MIGRATED
+    )
+    session.add(version)
+    session.flush()
+    model.active_design_version_id = version.id
+    model.next_design_version_number = 2
+    session.add(model)
+    session.flush()
+    assert version.id is not None
+    return version.id
+
+
 def _ensure_sentinel_rows() -> None:
     """Create sentinel Model + File rows used by external (non-vault) print jobs."""
     from app.db.models import (
@@ -276,6 +305,7 @@ def _ensure_sentinel_rows() -> None:
         if sentinel_file is None:
             sentinel_file = File(
                 model_id=sentinel_model.id,
+                design_version_id=ensure_sentinel_version(session, sentinel_model),
                 path="/dev/null",
                 original_filename="__external__",
                 file_type=FileType.GCODE,

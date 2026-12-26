@@ -34,6 +34,9 @@ def _status_report(sim: PrintSim) -> dict[str, Any]:
     sim.progress()
     return {
         "print": {
+            "command": "push_status",
+            "msg": 0,
+            "ams": {"ams": []},
             "gcode_state": _SIM_TO_BAMBU_STATE.get(sim.state, "IDLE"),
             "mc_percent": round(sim.progress() * 100),
             "subtask_name": sim.filename or None,
@@ -67,7 +70,7 @@ class FakeMqttClient:
         *,
         expected_access_code: Optional[str] = None,
         reject_commands: bool = False,
-        pushall_report: dict[str, Any] | None = None,
+        pushall_report: dict[str, Any] | bytes | None = None,
     ) -> None:
         self.sim = sim
         self.expected_access_code = expected_access_code
@@ -78,6 +81,7 @@ class FakeMqttClient:
         self.username: Optional[str] = None
         self.password: Optional[str] = None
         self.tls_configured = False
+        self.reconnect_on_failure = True
         self.subscriptions: list[tuple[str, int]] = []
         self.on_connect = None
         self.on_message = None
@@ -121,7 +125,7 @@ class FakeMqttClient:
         body = json.loads(payload)
         self.published_topics.append(topic)
         self.published.append(body)
-        report: dict[str, Any]
+        report: dict[str, Any] | bytes
         if "pushing" in body:
             report = self.pushall_report or _status_report(self.sim)
         else:
@@ -149,7 +153,9 @@ class FakeMqttClient:
         if self.on_message is not None:
             message = SimpleNamespace(
                 topic=topic.replace("/request", "/report"),
-                payload=json.dumps(report).encode(),
+                payload=report
+                if isinstance(report, bytes)
+                else json.dumps(report).encode(),
             )
             self.on_message(self, None, message)
         return _FakePublishInfo(published=True)
@@ -160,18 +166,21 @@ def make_mqtt_factory(
     *,
     expected_access_code: Optional[str] = None,
     reject_commands: bool = False,
-    pushall_report: dict[str, Any] | None = None,
-) -> tuple[Callable[[], FakeMqttClient], list[FakeMqttClient]]:
+    pushall_report: dict[str, Any] | bytes | None = None,
+) -> tuple[Callable[..., FakeMqttClient], list[FakeMqttClient]]:
     """Raw-client factory injected below provider credential/TLS setup."""
     built: list[FakeMqttClient] = []
 
-    def factory() -> FakeMqttClient:
+    def factory(*, reconnect: bool = True) -> FakeMqttClient:
+        # Accepts the provider's ``_default_mqtt_client`` signature, so tests
+        # can patch either seam; a one-shot start client asks for no reconnect.
         client = FakeMqttClient(
             sim,
             expected_access_code=expected_access_code,
             reject_commands=reject_commands,
             pushall_report=pushall_report,
         )
+        client.reconnect_on_failure = reconnect
         built.append(client)
         return client
 

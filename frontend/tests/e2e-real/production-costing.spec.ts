@@ -1,4 +1,6 @@
 /** Verifies saved per-piece costs using real profiles, print history and pricing templates. */
+import { DESKTOP_CHROMIUM } from "../playwright-desktop";
+import { PIXEL_9 } from "../playwright-mobile";
 import { ADMIN, authBundleFor, expect, test } from "./helpers";
 import {
   clickModelAction,
@@ -132,11 +134,17 @@ test.describe("production costing", () => {
     );
 
     await page.goto("/profiles?tab=pricing");
-    await page.getByLabel("Profit margin (%)").fill("20");
-    await page.getByLabel("Tax (%)").fill("10");
-    await page.getByLabel("New template name").fill(name);
-    await page.getByRole("button", { name: "Save pricing template" }).click();
-    await expect(page.getByRole("main").getByText(name, { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "New template", exact: true }).click();
+    const template = page.getByRole("dialog", { name: "New pricing template", exact: true });
+    await template.getByLabel("Name", { exact: true }).fill(name);
+    await template.getByLabel("Profit margin (%)").fill("20");
+    await template.getByLabel("Tax (%)").fill("10");
+    await template.getByRole("button", { name: "Save template", exact: true }).click();
+    await expect(template).toHaveCount(0);
+    const templateRow = page
+      .getByRole("table", { name: "Pricing templates", exact: true })
+      .getByRole("row", { name, exact: true });
+    await expect(templateRow).toBeVisible();
 
     const configUrl = `${api}/config`;
     const originalConfig = await page.request.get(configUrl, { headers });
@@ -162,23 +170,15 @@ test.describe("production costing", () => {
     }
 
     try {
-      await page.goto("/settings");
-      await page
-        .getByRole("navigation", { name: "Settings sections" })
-        .getByRole("button", { name: "Pricing", exact: true })
-        .click();
-      const defaults = page.getByRole("form", { name: "Default pricing" });
-      await defaults.getByLabel("Pricing template", { exact: true }).selectOption({ label: name });
-      await expect(defaults.getByLabel("Default profit margin (%)")).toHaveValue("20");
-      await expect(defaults.getByLabel("Default sales tax (%)")).toHaveValue("10");
       const defaultsWrite = page.waitForResponse(
         (response) => response.url().endsWith("/config") && response.request().method() === "PUT",
       );
-      await defaults.getByRole("button", { name: "Save default pricing" }).click();
+      await templateRow
+        .getByRole("button", { name: `Make ${name} the default`, exact: true })
+        .click();
       expect((await defaultsWrite).ok()).toBe(true);
       await page.reload();
-      await expect(defaults.getByLabel("Default profit margin (%)")).toHaveValue("20");
-      await expect(defaults.getByLabel("Default sales tax (%)")).toHaveValue("10");
+      await expect(templateRow.getByText("Default", { exact: true })).toBeVisible();
 
       await page.goto(`${modelPath}?tab=costing`);
       const form = page.getByRole("form", { name: "Production estimate" });
@@ -228,19 +228,25 @@ test.describe("production costing", () => {
       expect(savedEstimate.estimate.pricing).toEqual({ margin_percent: 20, tax_percent: 10 });
       expect(savedEstimate.estimate.printer.name).toBe(`Machine ${name}`);
       const cost = page.getByLabel("Cost per piece");
-      await expect(cost.getByText("$4.55", { exact: true })).toBeVisible();
+      const finalPrice = cost.getByText("4.55 USD", { exact: true });
+      await expect(finalPrice).toBeVisible();
+      await page.setViewportSize(PIXEL_9.viewport);
       await page.reload();
       await expect(printerChoice).toHaveValue(`printer-${printer.id}`);
-      await expect(cost.getByText("$4.55", { exact: true })).toBeVisible();
-      await expect(cost.getByText("$3.31 to make · $0.83 profit per piece")).toBeVisible();
+      await finalPrice.scrollIntoViewIfNeeded();
+      await expect(finalPrice).toBeInViewport({ ratio: 1 });
+      await expect(cost.getByText("3.31 USD to make · 0.83 USD profit per piece")).toBeVisible();
       await expect(cost.getByText("Tax (10%)")).toBeVisible();
-      await expect(cost.getByText("$0.41", { exact: true })).toBeVisible();
+      await expect(cost.getByText("0.41 USD", { exact: true })).toBeVisible();
       await expect(cost.getByText("Expected reprints")).toBeVisible();
       const legend = cost
         .getByText("Additional hourly costs", { exact: true })
         .locator("xpath=../..");
-      await expect(legend.getByText("$1.00")).toBeVisible();
+      await expect(legend.getByText("1.00 USD", { exact: true })).toBeVisible();
       await expect(legend.getByText("30%")).toBeVisible();
+      expect(
+        await cost.evaluate((breakdown) => breakdown.scrollWidth <= breakdown.clientWidth),
+      ).toBe(true);
       const segmentColors = await cost
         .locator(".h-3 > span")
         .evaluateAll((segments) =>
@@ -249,18 +255,22 @@ test.describe("production costing", () => {
       expect(new Set(segmentColors).size).toBe(6);
       await cost.screenshot({ path: testInfo.outputPath("costing-breakdown.png") });
 
+      await page.setViewportSize(DESKTOP_CHROMIUM.viewport);
       await expect(form.getByLabel("Filament per copy")).toHaveValue("100");
       await form.getByRole("link", { name: "Manage profiles" }).click();
-      await page.getByRole("tab", { name: "Pricing templates" }).click();
-      await page.getByRole("button", { name: `Delete ${name}`, exact: true }).click();
+      await page.getByRole("tab", { name: "Pricing", exact: true }).click();
+      await templateRow
+        .getByRole("button", { name: `More actions for ${name}`, exact: true })
+        .click();
+      await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
       await page
         .getByRole("dialog", { name: "Delete pricing template?" })
         .getByRole("button", { name: "Delete template" })
         .click();
-      await expect(page.getByRole("main").getByText(name, { exact: true })).toHaveCount(0);
+      await expect(templateRow).toHaveCount(0);
       await restorePricing();
       await page.goto(`${modelPath}?tab=costing`);
-      await expect(cost.getByText("$4.55", { exact: true })).toBeVisible();
+      await expect(finalPrice).toBeVisible();
 
       await clickModelAction(page, "Delete model");
       await page.getByRole("dialog").getByRole("button", { name: "Delete", exact: true }).click();
@@ -408,13 +418,13 @@ test.describe("production costing", () => {
       await purchase.fill("500");
       await editor.getByLabel("Expected lifetime (print hours)").fill("1000");
       await editor.getByRole("button", { name: "Close", exact: true }).click();
-      await expect(details.getByRole("status", { name: "Machine cost per print hour" })).toHaveText(
-        "$0.50",
-      );
+      const hourlyCost = details.getByRole("status", { name: "Machine cost per print hour" });
+      await expect(hourlyCost).toHaveText("0.50 USD");
+      await opened.setViewportSize(PIXEL_9.viewport);
       await opened.reload();
-      await expect(details.getByRole("status", { name: "Machine cost per print hour" })).toHaveText(
-        "$0.50",
-      );
+      await expect(hourlyCost).toHaveText("0.50 USD");
+      await hourlyCost.scrollIntoViewIfNeeded();
+      await expect(hourlyCost).toBeInViewport({ ratio: 1 });
       await opened.screenshot({ path: testInfo.outputPath("profiles-after.png") });
       await opened.close();
       opened = undefined;

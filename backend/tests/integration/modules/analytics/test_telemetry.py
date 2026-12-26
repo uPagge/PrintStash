@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
+from app.core.telemetry_sampling import TelemetryInterval
 from app.modules.analytics.duckdb_projection import connect
 from app.modules.analytics.telemetry import append_duckdb, from_snapshot
 
@@ -11,21 +12,177 @@ class TestDuckDBTelemetry:
         path = tmp_path / "analytics.duckdb"
         sample = from_snapshot(1, datetime(2026, 1, 1, tzinfo=UTC), None, None)
 
-        append_duckdb(path, [sample], 90)
-        append_duckdb(path, [sample], 90)
+        append_duckdb(path, [sample], 90, interval=TelemetryInterval.SECONDS_5)
+        append_duckdb(path, [sample], 90, interval=TelemetryInterval.SECONDS_5)
 
         with connect(path) as analytics:
             assert analytics.sql(
                 "SELECT printer_id, state FROM printer_telemetry"
             ).fetchall() == [(1, "offline")]
 
+    def test_fleet_replay_keeps_the_first_value_for_each_slot(self, tmp_path):
+        from dataclasses import replace
+
+        from app.modules.analytics.telemetry import TelemetryPrinterState
+
+        path = tmp_path / "analytics.duckdb"
+        point = datetime(2026, 1, 31, 23, 59, 55, tzinfo=UTC)
+        sample = replace(
+            from_snapshot(1, point, None, None),
+            state=TelemetryPrinterState.IDLE,
+            nozzle_c=210.0,
+        )
+        other = replace(sample, nozzle_c=170.0)
+        fleet = [replace(sample, printer_id=n) for n in range(1, 260)]
+        later = point + timedelta(seconds=5)
+        append_duckdb(path, [sample, other], 90, interval=TelemetryInterval.SECONDS_5)
+
+        append_duckdb(
+            path,
+            [other, *reversed(fleet), replace(other, sampled_at=later)],
+            90,
+            interval=TelemetryInterval.SECONDS_30,
+        )
+
+        with connect(path) as analytics:
+            assert analytics.execute("""
+                SELECT count(*),sum(nozzle_c),sum(cadence_seconds)
+                FROM printer_telemetry
+            """).fetchone() == (260, 259 * 210 + 170, 259 * 30 + 5)
+            assert analytics.execute("""
+                SELECT samples, nozzle_c_last FROM telemetry_by_minute
+                WHERE printer_id = 1 ORDER BY bucket
+            """).fetchall() == [(1, 210.0), (6, 170.0)]
+
+    def test_steady_fleet_sample_bounds_catalog_reads(self):
+        import duckdb
+
+        from app.modules.analytics.duckdb_telemetry import (
+            ensure_duckdb_ledger,
+            insert_duckdb_records,
+        )
+        from app.modules.analytics.rollups import refresh_duck_rollups
+        from app.modules.analytics.telemetry import duckdb_record
+
+        point = datetime(2026, 1, 1)
+        batch = [
+            duckdb_record(
+                from_snapshot(i, point.replace(tzinfo=UTC), None, None),
+                TelemetryInterval.SECONDS_5,
+            )
+            for i in range(1, 11)
+        ]
+        # Query logging belongs only to a disposable database. The application
+        # locks its DuckDB configuration when opening the analytics store.
+        with duckdb.connect(
+            ":memory:", config={"threads": 1, "enable_external_access": False}
+        ) as analytics:
+            ensure_duckdb_ledger(analytics)
+            refresh_duck_rollups(analytics, [])
+            analytics.execute("CALL enable_logging('QueryLog', storage='memory')")
+            ensure_duckdb_ledger(analytics)
+            insert_duckdb_records(analytics, batch)
+            refresh_duck_rollups(analytics, [(row[0], row[1]) for row in batch])
+            analytics.execute("CALL disable_logging()")
+
+            count = analytics.execute(
+                "SELECT count(*) FROM duckdb_logs WHERE message ILIKE '%information_schema.columns%'"
+            ).fetchone()
+            assert count is not None
+            assert 0 < count[0] <= 4
+
+    def test_retention_limits_each_read_to_nearby_buckets(self, tmp_path):
+        from dataclasses import replace
+
+        from app.modules.analytics.duckdb_state_rollups import STATE_ROLLUP_TABLE
+        from app.modules.analytics.rollups import (
+            Resolution,
+            rebuild_duck_rollups,
+            refresh_duck_rollups,
+        )
+        from app.modules.analytics.telemetry import TelemetryPrinterState
+
+        path = tmp_path / "retained.duckdb"
+        edge = datetime(2026, 1, 31, 23, 59, 45, tzinfo=UTC)
+        now = edge + timedelta(days=90)
+        sample = replace(
+            from_snapshot(1, edge, None, None),
+            state=TelemetryPrinterState.PRINTING,
+            nozzle_c=200,
+        )
+        # The old sample reaches across the hour. The late reading will
+        # refresh some of the very same buckets that expiration touched.
+        old = replace(sample, sampled_at=edge - timedelta(seconds=5), nozzle_c=180)
+        middle = replace(sample, sampled_at=edge + timedelta(days=15))
+        append_duckdb(
+            path, [old, sample, middle], 90, interval=TelemetryInterval.SECONDS_30
+        )
+        current = replace(sample, sampled_at=now)
+        late = replace(sample, sampled_at=edge + timedelta(seconds=5), nozzle_c=215)
+        append_duckdb(path, [late, current], 90, interval=TelemetryInterval.SECONDS_30)
+
+        tables = {r.name_sql for r in Resolution} | {STATE_ROLLUP_TABLE}
+        with connect(path) as analytics:
+
+            def snapshot():
+                return {
+                    name: analytics.execute(
+                        f"SELECT * FROM {name} ORDER BY ALL"
+                    ).fetchall()
+                    for name in tables
+                }
+
+            actual = snapshot()
+            assert all(actual.values())
+            assert analytics.execute(
+                "SELECT nozzle_c FROM printer_telemetry ORDER BY sampled_at"
+            ).fetchall() == [(200,), (215,), (200,), (200,)]
+            rebuild_duck_rollups(analytics)
+            assert snapshot() == actual
+
+            # Record the time ranges sent to DuckDB, keeping its real joins,
+            # state spans and read-after-write checks. A single range between
+            # both ends forces scans of months that cannot affect the result.
+            spans = {}
+
+            class Reads:
+                def execute(self, query, params=None):
+                    sql = query.split()
+                    if sql[:2] == ["INSERT", "INTO"] and sql[2] in tables:
+                        bound = (
+                            params["buckets"] if isinstance(params, dict) else params
+                        )
+                        dates = [v for v in bound if isinstance(v, datetime)]
+                        spans.setdefault(sql[2], []).append((min(dates), max(dates)))
+                    return analytics.execute(query, params)
+
+            refresh_duck_rollups(
+                Reads(),
+                [(1, s.sampled_at.replace(tzinfo=None)) for s in (late, current)],
+                edge.replace(tzinfo=None),
+            )
+            assert spans.keys() == tables
+            for intervals in spans.values():
+                assert all(
+                    end - start <= timedelta(hours=1) for start, end in intervals
+                )
+            assert snapshot() == actual
+
     def test_prunes_samples_past_retention(self, tmp_path):
         path = tmp_path / "analytics.duckdb"
         earlier = datetime(2026, 1, 1, tzinfo=UTC)
-        append_duckdb(path, [from_snapshot(1, earlier, None, None)], 2)
+        append_duckdb(
+            path,
+            [from_snapshot(1, earlier, None, None)],
+            2,
+            interval=TelemetryInterval.SECONDS_5,
+        )
 
         append_duckdb(
-            path, [from_snapshot(2, earlier + timedelta(days=3), None, None)], 2
+            path,
+            [from_snapshot(2, earlier + timedelta(days=3), None, None)],
+            2,
+            interval=TelemetryInterval.SECONDS_5,
         )
 
         with connect(path) as analytics:
@@ -65,9 +222,16 @@ class TestTemperatureSeries:
             ),
             from_snapshot(1, start + timedelta(seconds=15), None, None),
         ]
-        append_duckdb(tmp_path / "analytics.duckdb", snapshots, 90)
+        append_duckdb(
+            tmp_path / "analytics.duckdb",
+            snapshots,
+            90,
+            interval=TelemetryInterval.SECONDS_5,
+        )
 
-        series = read_temperature_series(1, start, start + timedelta(hours=2))
+        series = read_temperature_series(
+            1, start, start + timedelta(hours=2), interval=TelemetryInterval.SECONDS_5
+        )
 
         assert isinstance(series, TemperatureSeries)
         assert len(series.points) == 720
@@ -109,10 +273,12 @@ class TestTemperatureSeries:
             replace(record, sampled_at=end, nozzle_c=300),
         ]
         for reading in readings:
-            append_duckdb(path, [reading], 90)
-            append_duckdb(path, [reading], 90)
+            append_duckdb(path, [reading], 90, interval=TelemetryInterval.SECONDS_5)
+            append_duckdb(path, [reading], 90, interval=TelemetryInterval.SECONDS_5)
 
-        series = read_temperature_series(1, start, end)
+        series = read_temperature_series(
+            1, start, end, interval=TelemetryInterval.SECONDS_5
+        )
 
         assert isinstance(series, TemperatureSeries)
         assert len(series.points) <= 720
@@ -128,9 +294,20 @@ class TestDuckDBLedgerPartitions:
         path = tmp_path / "analytics.duckdb"
         for month in (1, 2, 3):
             sampled_at = datetime(2026, month, 20, tzinfo=UTC)
-            append_duckdb(path, [from_snapshot(month, sampled_at, None, None)], None)
+            append_duckdb(
+                path,
+                [from_snapshot(month, sampled_at, None, None)],
+                None,
+                interval=TelemetryInterval.SECONDS_5,
+            )
 
-        append_duckdb(path, [], 35, at=datetime(2026, 3, 21, tzinfo=UTC))
+        append_duckdb(
+            path,
+            [],
+            35,
+            at=datetime(2026, 3, 21, tzinfo=UTC),
+            interval=TelemetryInterval.SECONDS_5,
+        )
 
         with connect(path) as stored:
             assert stored.execute(
@@ -162,7 +339,7 @@ class TestDuckDBLedgerPartitions:
                 "INSERT INTO printer_telemetry (printer_id, sampled_at, state) VALUES (11, '2026-02-02', 'printing')"
             )
 
-        append_duckdb(path, [], None)
+        append_duckdb(path, [], None, interval=TelemetryInterval.SECONDS_5)
 
         with connect(path) as stored:
             assert stored.execute(
@@ -199,10 +376,16 @@ class TestDuckDBLedgerPartitions:
                 replace(record, sampled_at=at + timedelta(minutes=1), nozzle_c=220),
             ],
             90,
+            interval=TelemetryInterval.SECONDS_5,
         )
 
         start = at + timedelta(seconds=5)
-        series = read_temperature_series(1, start, at + timedelta(days=1, seconds=15))
+        series = read_temperature_series(
+            1,
+            start,
+            at + timedelta(days=1, seconds=15),
+            interval=TelemetryInterval.SECONDS_5,
+        )
 
         assert isinstance(series, TemperatureSeries)
         assert len(series.points) <= 720
@@ -225,7 +408,7 @@ class TestDuckDBLedgerPartitions:
                 "CREATE VIEW printer_telemetry AS SELECT * FROM printer_telemetry_202601"
             )
 
-        append_duckdb(path, [], None)
+        append_duckdb(path, [], None, interval=TelemetryInterval.SECONDS_5)
 
         with connect(path) as stored:
             assert stored.execute(

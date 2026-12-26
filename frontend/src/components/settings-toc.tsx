@@ -8,17 +8,9 @@ interface TocItem {
   label: string;
 }
 
-function slug(label: string, index: number): string {
-  const base = label
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return `settings-${base || "group"}-${index}`;
-}
-
 /**
  * "On this page" for a long Settings section: it lists the section's groups
- * (every `SettingsCard`), jumps to one, and marks the group in view. It reads the
+ * (every `SettingsCard` with a heading), jumps to one, and marks the group in view. It reads the
  * rendered groups, so a section never has to declare its own list.
  */
 export function SettingsToc({ scope, section }: { scope: string; section: string }) {
@@ -34,12 +26,13 @@ export function SettingsToc({ scope, section }: { scope: string; section: string
         root!.querySelectorAll<HTMLElement>('section.settings-card[role="group"]'),
       ).filter(
         (group) =>
-          !group.closest("[hidden]") && !group.parentElement?.closest("section.settings-card"),
+          !group.closest("[hidden]") &&
+          !group.parentElement?.closest("section.settings-card") &&
+          group.querySelector(":scope > .settings-card-head") !== null,
       );
-      const next = groups.flatMap((group, index) => {
+      const next = groups.flatMap((group) => {
         const label = group.getAttribute("aria-label");
-        if (!label) return [];
-        if (!group.id) group.id = slug(label, index);
+        if (!label || !group.id) return [];
         return [{ id: group.id, label }];
       });
       setItems((current) =>
@@ -55,7 +48,7 @@ export function SettingsToc({ scope, section }: { scope: string; section: string
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["aria-label", "hidden"],
+      attributeFilter: ["aria-label", "hidden", "id"],
     });
     return () => mutations.disconnect();
   }, [scope, section]);
@@ -84,8 +77,11 @@ export function SettingsToc({ scope, section }: { scope: string; section: string
 
   if (items.length < 3) return null;
   return (
-    <aside aria-label={uiText("On this page")} className="sticky top-0 hidden self-start xl:block">
-      <p className="mb-2.5 font-mono text-2xs font-medium uppercase tracking-wider text-muted-foreground">
+    <aside
+      aria-label={uiText("On this page")}
+      className="sticky top-0 hidden self-start @min-[70rem]/page:block"
+    >
+      <p className="mb-2.5 font-mono text-2xs font-medium uppercase tracking-wider text-muted-foreground [&:lang(ja)]:font-sans [&:lang(ja)]:tracking-normal">
         {uiText("On this page")}
       </p>
       <ul>

@@ -14,8 +14,10 @@
  * catches the other direction: a supported provider with no setup option is a
  * printer nobody can add, with nothing anywhere saying so.
  */
+// @vitest-environment node
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { setLocale } from "@/lib/locale";
 
 import type { PrinterProvider } from "@/types";
 import type { PrinterVariant } from "@/types/printers";
@@ -50,23 +52,23 @@ const EXPECTED_SETUP_CATALOG: readonly SetupCatalogRow[] = [
     "elegoo_neptune4",
     "Elegoo Neptune 4 / Moonraker",
   ],
-  ["prusalink", "PrusaLink (beta)", "prusalink", null, "PrusaLink"],
-  ["octoprint", "OctoPrint (beta)", "octoprint", null, "OctoPrint"],
+  ["prusalink", "PrusaLink", "prusalink", null, "PrusaLink"],
+  ["octoprint", "OctoPrint", "octoprint", null, "OctoPrint"],
   [
     "elegoo_centauri_carbon",
-    "Elegoo Centauri Carbon (beta)",
+    "Elegoo Centauri Carbon",
     "elegoo_centauri",
     "elegoo_centauri_carbon",
     "Elegoo Centauri Carbon",
   ],
   [
     "elegoo_centauri_carbon_2",
-    "Elegoo Centauri Carbon 2 (beta)",
+    "Elegoo Centauri Carbon 2",
     "elegoo_centauri",
     "elegoo_centauri_carbon_2",
     "Elegoo Centauri Carbon 2",
   ],
-  ["bambu_lan", "Bambu LAN (beta)", "bambu_lan", null, "Bambu LAN"],
+  ["bambu_lan", "Bambu LAN", "bambu_lan", null, "Bambu LAN"],
 ];
 
 describe("setupProviderFields", () => {
@@ -123,6 +125,22 @@ describe("providerAddress", () => {
 });
 
 describe("PRINTER_SETUP_OPTIONS", () => {
+  afterEach(() => setLocale("en"));
+
+  it.each([
+    ["en", "Elegoo Neptune 4 family"],
+    ["es", "Serie Elegoo Neptune 4"],
+    ["de", "Elegoo Neptune 4-Serie"],
+    ["fr", "Gamme Elegoo Neptune 4"],
+    ["ja", "Elegoo Neptune 4シリーズ"],
+    ["zh-CN", "Elegoo Neptune 4 系列"],
+  ] as const)("names the Neptune family in %s", (locale, expected) => {
+    setLocale(locale);
+    expect(PRINTER_SETUP_OPTIONS.find((option) => option.value === "elegoo_neptune4")?.label).toBe(
+      expected,
+    );
+  });
+
   it("keeps setup kinds, labels, and transport mappings stable", () => {
     expect(
       PRINTER_SETUP_OPTIONS.map(({ value, label }) => {

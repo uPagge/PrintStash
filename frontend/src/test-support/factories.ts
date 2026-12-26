@@ -1,11 +1,13 @@
 import { NO_PREVIEWS } from "@/types/previews";
+import type { CardRevision } from "@/types/library-browse";
 import type { SlicerProfileRead } from "@/types/slicer-profiles";
 import type { ComputeStatus } from "@/types/system";
 import type { GcPlan } from "@/lib/api/gc";
-import type { TrashedModelRead, TrashedMultipartModelRead } from "@/types";
+import type { TrashedCollectionRead, TrashedModelRead, TrashedMultipartModelRead } from "@/types";
 import type { VolumeMeasurement } from "@/types/models";
 import type { ArtifactCacheRead } from "@/lib/api/artifact-cache";
 import type { MeshWorkersRead } from "@/lib/api/mesh-workers";
+import type { LibrarySelectionPage } from "@/types/library-browse";
 /**
  * Builders for API-shaped objects — the frontend's arrange step.
  *
@@ -83,7 +85,7 @@ export function printerAccess(override?: Partial<PrinterAccess>): PrinterAccess 
 }
 
 /**
- * Every capability enabled, at `stable` support.
+ * Every capability enabled.
  *
  * The UI disables controls from this block, so a test asserting a control is
  * *absent* has to turn the matching capability off rather than trust a default —
@@ -101,7 +103,7 @@ export function printerCapabilities(override?: Partial<PrinterCapabilities>): Pr
     can_list_files: true,
     can_send_gcode: true,
     can_measure_consumption: true,
-    support_level: "stable",
+    can_import_history: true,
     support_notes: [],
     unsupported_actions: [],
     accepted_print_formats: ["gcode_text"],
@@ -114,7 +116,6 @@ export function aPrinterDiagnostics(override?: Partial<PrinterDiagnostics>): Pri
   return {
     printer_id: 4,
     provider: "moonraker",
-    support_level: "stable",
     capabilities: printerCapabilities(),
     unsupported_actions: [],
     notes: [],
@@ -124,7 +125,50 @@ export function aPrinterDiagnostics(override?: Partial<PrinterDiagnostics>): Pri
   };
 }
 
+/** A Spoolman connection that is on and reachable. */
+export function aSpoolmanStatus(
+  override: Partial<import("@/types").SpoolmanStatus> = {},
+): import("@/types").SpoolmanStatus {
+  return {
+    edit_epoch: "a".repeat(32),
+    edit_version: 1,
+    enabled: true,
+    base_url: "http://spoolman.test:7912",
+    has_api_key: false,
+    write_enabled: false,
+    write_force: false,
+    connected: true,
+    version: "0.18.0",
+    error: null,
+    http_status: null,
+    native_hook_detected: false,
+    ...override,
+  };
+}
+
+/** One spool in the Spoolman inventory. */
+export function aSpool(
+  override: Partial<import("@/types").SpoolRead> = {},
+): import("@/types").SpoolRead {
+  return {
+    id: 12,
+    filament_id: 4,
+    name: null,
+    filament_name: "PLA Red",
+    vendor_name: "Prusament",
+    material: "PLA",
+    color_hex: "#FF0000",
+    cost_per_kg: null,
+    remaining_weight: 800,
+    used_weight: 200,
+    archived: false,
+    location: null,
+    ...override,
+  };
+}
+
 /** A reachable Moonraker printer the caller may fully operate. */
+
 export function aPrinter(override?: Partial<PrinterRead>): PrinterRead {
   return {
     ...anEditingBase(),
@@ -222,6 +266,8 @@ export function aCollection(override?: Partial<CollectionRead>): CollectionRead 
     effective_role: "admin",
     tags: [],
     has_readme: false,
+    edit_epoch: "a".repeat(32),
+    edit_version: 1,
     ...override,
   };
 }
@@ -327,6 +373,32 @@ export function aModelListItem(override?: Partial<ModelListItem>): ModelListItem
   };
 }
 
+/** What the select-all read answers for the same items a listing shows as cards. */
+export function aLibrarySelectionPage(
+  models: Pick<ModelListItem, "id" | "name" | "edit_version" | "collection" | "tags">[],
+  override?: Partial<LibrarySelectionPage>,
+): LibrarySelectionPage {
+  const tags = [...new Set(models.flatMap((model) => model.tags))];
+  const paths = [...new Set(models.flatMap((model) => model.collection ?? []))];
+  return {
+    edit_epoch: anEditingBase().edit_epoch,
+    models: models.map((model) => ({
+      id: model.id,
+      name: model.name,
+      edit_version: model.edit_version,
+      collection_id: model.collection === null ? null : paths.indexOf(model.collection) + 1,
+      tag_ids: model.tags.map((tag) => tags.indexOf(tag) + 1),
+    })),
+    multipart: [],
+    collections: paths.map((path, index) => ({ id: index + 1, path })),
+    tags: tags.map((name, index) => ({ id: index + 1, name })),
+    next_cursor: null,
+    total: models.length + (override?.multipart?.length ?? 0),
+    authorization_revision: "a1",
+    ...override,
+  };
+}
+
 /** A local model detail with no revisions until a test selects one explicitly. */
 export function aModel(
   override?: Partial<import("@/types").ModelRead>,
@@ -353,6 +425,8 @@ export function aModel(
     files: [],
     starred: false,
     derivatives_revision: "0",
+    active_design_version_id: 1,
+    design_version_count: 1,
     similarity: { open_candidates: 0, confirmed: 0 },
     ...override,
   };
@@ -367,6 +441,7 @@ export function aRevision(
     original_filename: "leg.gcode",
     file_type: "gcode",
     version: 1,
+    design_version_id: 1,
     size_bytes: 128,
     sha256: "a".repeat(64),
     geometric_sha256: null,
@@ -376,6 +451,21 @@ export function aRevision(
     uploaded_at: FROZEN_NOW,
     metadata: null,
     tags: [],
+    ...override,
+  };
+}
+
+/** The G-code revision a Library card shows, as an administrator reads it. */
+export function aCardRevision(override?: Partial<CardRevision>): CardRevision {
+  return {
+    model_id: 1,
+    file_id: 1,
+    original_filename: "leg.gcode",
+    revision_number: 1,
+    revision_label: null,
+    revision_status: null,
+    is_recommended: false,
+    outcomes: [],
     ...override,
   };
 }
@@ -394,6 +484,10 @@ export function aModelPrintJob(
     filament_used_g: null,
     actual_duration_s: null,
     filament_cost: null,
+    planned_spools: [],
+    reported_spools: [],
+    plate_index: null,
+    batch_id: null,
     ...override,
   };
 }
@@ -861,6 +955,7 @@ export function aVaultConfig(
       data_dir: "/data/files",
       thumb_dir: "/data/thumbs",
     },
+    storage_provider_unreadable: false,
     storage_tier: "verified",
     storage_warnings: [],
     storage_unverified_acknowledged: false,
@@ -985,6 +1080,7 @@ export function aPrinterFile(
 ): import("@/types").PrinterFileRead {
   return {
     id: 50,
+    delete_etag: '"printer-file-50"',
     printer_id: 4,
     printer_name: "Voron",
     file_id: 20,
@@ -1161,6 +1257,21 @@ export function aTrashedMultipartModel(
   };
 }
 
+export function aTrashedCollection(
+  override?: Partial<TrashedCollectionRead>,
+): TrashedCollectionRead {
+  return {
+    id: 7,
+    name: "Old prints",
+    path: "workshop/old-prints",
+    parent_path: "workshop",
+    descendant_count: 0,
+    deleted_at: "2026-01-01T00:00:00Z",
+    expires_at: "2026-01-31T00:00:00Z",
+    ...override,
+  };
+}
+
 /** Available filter values for one Library scope. */
 export function aModelFacets(override: Partial<ModelFacetsRead> = {}): ModelFacetsRead {
   return {
@@ -1189,6 +1300,7 @@ export function aProjectProfile(
     wall_loops: null,
     infill_percent: null,
     plates: [],
+    slicer: null,
     ...override,
   };
 }

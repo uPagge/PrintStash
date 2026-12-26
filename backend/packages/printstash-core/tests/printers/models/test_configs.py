@@ -116,6 +116,7 @@ class TestCapability:
             "server_config",
             "printer_config",
             "material_state",
+            "print_history",
         ]
 
 
@@ -183,15 +184,14 @@ class TestProviderCapabilities:
     def test_accepts_a_plain_iterable_of_support_notes(self) -> None:
         capabilities = ProviderCapabilities(
             supported=frozenset(),
-            support_notes=["beta"],  # type: ignore[arg-type]
+            support_notes=["supervise first prints"],  # type: ignore[arg-type]
         )
 
-        assert capabilities.support_notes == ("beta",)
+        assert capabilities.support_notes == ("supervise first prints",)
 
-    def test_defaults_to_stable_with_no_notes(self) -> None:
+    def test_defaults_to_no_support_notes(self) -> None:
         capabilities = ProviderCapabilities(supported=frozenset())
 
-        assert capabilities.support_level == "stable"
         assert capabilities.support_notes == ()
 
     def test_defaults_to_allowing_a_send_while_busy(self) -> None:
@@ -199,6 +199,12 @@ class TestProviderCapabilities:
         # block legitimate queued uploads.
         assert (
             ProviderCapabilities(supported=frozenset()).requires_ready_before_send
+            is False
+        )
+
+    def test_trusts_no_printer_to_refuse_a_start_over_a_print(self) -> None:
+        assert (
+            ProviderCapabilities(supported=frozenset()).refuses_start_over_print
             is False
         )
 
@@ -215,6 +221,7 @@ class TestProviderCapabilities:
             ("can_send_gcode", Capability.SEND_GCODE),
             ("can_measure_consumption", Capability.MEASURED_CONSUMPTION),
             ("can_report_material_state", Capability.MATERIAL_STATE),
+            ("can_import_history", Capability.PRINT_HISTORY),
         ],
     )
     def test_exposes_each_capability_as_its_own_flag(
@@ -259,20 +266,19 @@ class TestProviderCapabilities:
             "can_send_gcode",
             "can_measure_consumption",
             "can_report_material_state",
+            "can_import_history",
         }
         assert all(flags.values())
 
     def test_serializes_for_the_api_with_json_ready_collections(self) -> None:
         capabilities = ProviderCapabilities(
             supported=frozenset({Capability.START}),
-            support_level="beta",
             support_notes=("supervise first prints",),
         )
 
         payload = capabilities.as_api_dict()
 
         # Lists, not tuples or frozensets: this goes straight into a response.
-        assert payload["support_level"] == "beta"
         assert payload["support_notes"] == ["supervise first prints"]
         assert isinstance(payload["unsupported_actions"], list)
         assert payload["can_start"] is True

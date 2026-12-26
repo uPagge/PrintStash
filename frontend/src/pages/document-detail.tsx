@@ -31,6 +31,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { TabBar } from "@/components/ui/tabs";
 import { PageFailure } from "@/components/page-failure";
+import { createRequestKeys } from "@/lib/request-key";
 import { getSessionVersion } from "@/lib/session-transport";
 import { ApiError, parseApiError, userMessage } from "@/lib/errors";
 import type { DocumentRead } from "@/types";
@@ -89,9 +90,9 @@ export default function DocumentDetailPage({
   embeddedDocumentId?: number;
 } = {}) {
   const locale = useUiLocale();
-  const routeParams = useParams({ strict: false });
+  const routeParams = useParams({ strict: false, shouldThrow: false });
   const embedded = embeddedDocumentId !== undefined;
-  const id = embedded ? String(embeddedDocumentId) : routeParams.id;
+  const id = embedded ? String(embeddedDocumentId) : routeParams?.id;
   const isNew = id === "new";
   const docId = Number(id);
   const { user } = useAuth();
@@ -128,6 +129,7 @@ export default function DocumentDetailPage({
 
   const documentQuery = useDocument(isNew || invalidId ? null : docId);
   const mutations = useDocumentMutations();
+  const [createKeys] = useState(createRequestKeys);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [modeChoice, setModeChoice] = useState<{ docId: number; mode: ViewMode } | null>(null);
   const [recovery, setRecovery] = useState<SaveRecovery | null>(null);
@@ -314,15 +316,18 @@ export default function DocumentDetailPage({
     setSavingKey(docKey);
     try {
       if (isNew) {
+        const payload = {
+          name: draftName.trim() || uiText("Untitled document"),
+          collection_id: doc.model_id === null ? collectionId : null,
+          model_id: doc.model_id ?? undefined,
+          body: draftBody,
+        };
         const created = await mutations.create.mutateAsync({
           session,
-          payload: {
-            name: draftName.trim() || uiText("Untitled document"),
-            collection_id: doc.model_id === null ? collectionId : null,
-            model_id: doc.model_id ?? undefined,
-            body: draftBody,
-          },
+          payload,
+          key: createKeys.keyFor(JSON.stringify([session, payload])),
         });
+        createKeys.settle();
         if (getSessionVersion() !== session || routeRef.current !== route) return;
         setModeChoice({ docId: created.id, mode: "edit" });
         router.replace(`/documents/${created.id}`);
@@ -341,8 +346,9 @@ export default function DocumentDetailPage({
       setDraft(null);
       setModeChoice({ docId: docKey, mode: "preview" });
     } catch (err) {
-      if (getSessionVersion() !== session || routeRef.current !== route) return;
       const error = parseApiError(err);
+      if (error.code === "document_request_conflict") createKeys.settle();
+      if (getSessionVersion() !== session || routeRef.current !== route) return;
       if (!isNew && error.status === 412 && error.code === "edit_conflict") {
         await recoverSave({ kind: "conflict" });
       } else if (!isNew && (error.status >= 500 || error.code === "network_unreachable")) {
@@ -384,6 +390,8 @@ export default function DocumentDetailPage({
     }
   }
 
+  // During a setup check the hidden editor can outlive its route match.
+  if (!embedded && !routeParams) return null;
   if (notFound && !liveDraft) return <NotFound />;
   if (accessDenied && !liveDraft) {
     return (
@@ -430,7 +438,7 @@ export default function DocumentDetailPage({
       (draftName !== liveDraft.base.name || draftBody !== (liveDraft.base.body ?? "")));
 
   return (
-    <div className="h-full flex flex-col bg-background">
+    <div className="@container/document flex h-full flex-col overflow-y-auto bg-background">
       {documentQuery.isError && !accessDenied && !activeRecovery && (
         <div role="alert" className="p-4 text-sm text-destructive">
           <p>{userMessage(documentQuery.error)}</p>
@@ -487,7 +495,7 @@ export default function DocumentDetailPage({
         className={
           embedded
             ? "flex min-h-0 flex-1 flex-col overflow-hidden bg-card"
-            : `mx-4 my-4 flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border bg-card sm:mx-6 lg:mx-auto lg:w-[calc(100%-3rem)] ${hasMediaPreview ? "lg:max-w-448" : isMarkdown ? "lg:max-w-384" : "lg:max-w-5xl"}`
+            : `mx-4 my-4 flex min-h-0 flex-1 flex-col overflow-y-auto rounded-lg border border-border bg-card sm:mx-6 lg:mx-auto lg:w-[calc(100%-3rem)] ${hasMediaPreview ? "lg:max-w-448" : isMarkdown ? "lg:max-w-384" : "lg:max-w-5xl"}`
         }
       >
         <header className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-border bg-surface-container-low px-4 py-3">
@@ -501,7 +509,9 @@ export default function DocumentDetailPage({
             </Link>
           )}
           {embedded ? (
-            <h3 className="min-w-0 flex-1 break-words text-sm font-semibold">{doc.name}</h3>
+            <h3 className="min-w-0 flex-1 basis-40 wrap-anywhere text-sm font-semibold">
+              {doc.name}
+            </h3>
           ) : mode === "edit" ? (
             <Input
               type="text"
@@ -513,7 +523,7 @@ export default function DocumentDetailPage({
               className="min-w-40 flex-1 text-base font-semibold"
             />
           ) : (
-            <h1 className="min-w-0 flex-1 break-words text-2xl font-semibold leading-tight text-foreground">
+            <h1 className="min-w-0 flex-1 basis-40 wrap-anywhere text-2xl font-semibold leading-tight text-foreground">
               {doc.name}
             </h1>
           )}
@@ -588,15 +598,15 @@ export default function DocumentDetailPage({
           }
           className={
             editing || hasMediaPreview
-              ? "flex min-h-0 flex-1 flex-col"
-              : "min-h-0 flex-1 overflow-auto px-4 py-5 pb-24 sm:px-6 md:pb-6"
+              ? "flex min-h-52 flex-1 flex-col"
+              : "min-h-32 flex-1 overflow-auto px-4 py-5 sm:px-6 md:pb-6"
           }
         >
           {/* Markdown: edit or preview */}
           {isMarkdown &&
             (mode === "edit" ? (
               <>
-                <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-2">
+                <div className="grid min-h-0 flex-1 grid-cols-1 @min-[60rem]/document:grid-cols-2">
                   <section
                     className="flex min-h-0 min-w-0 flex-col bg-background"
                     aria-label={uiText("Markdown source")}
@@ -632,7 +642,7 @@ export default function DocumentDetailPage({
                   </section>
                   <section
                     aria-label={uiText("Live preview")}
-                    className="hidden min-h-0 min-w-0 flex-col border-s border-border bg-card lg:flex"
+                    className="hidden min-h-0 min-w-0 flex-col border-s border-border bg-card @min-[60rem]/document:flex"
                   >
                     <div className="flex items-center gap-2 border-b border-border px-4 py-2 text-xs font-medium text-muted-foreground">
                       <Eye className="size-3.5" aria-hidden />

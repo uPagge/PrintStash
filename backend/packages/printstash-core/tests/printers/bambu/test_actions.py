@@ -384,10 +384,6 @@ class TestUnsupportedOperations:
 
 
 class TestCapabilities:
-    def test_declares_itself_beta(self) -> None:
-        # `docs/provider-support.md` publishes this level; the UI shows it.
-        assert make_client().capabilities.support_level == "beta"
-
     def test_requires_the_printer_to_be_ready_before_sending(self) -> None:
         # Bambu accepts an upload while printing and then loses it.
         assert make_client().capabilities.requires_ready_before_send is True
@@ -401,7 +397,7 @@ class TestCapabilities:
 
 
 def _recorder(payloads: list[dict[str, Any]]) -> Any:
-    async def send(payload: dict[str, Any]) -> dict[str, Any]:
+    async def send(payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         payloads.append(payload)
         return {"ok": True}
 

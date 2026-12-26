@@ -55,8 +55,11 @@ const pendingImport: InboxItem = {
   manifest: { kind: "direct" },
   target_collection_id: null,
   requested_tags: [],
+  data_unreadable: false,
   job_id: null,
   resulting_model_id: null,
+  resulting_multipart_model_id: null,
+  grouping: "separate",
   results: [],
   error_code: null,
   retryable: false,
@@ -216,6 +219,46 @@ describe("InboxPage", () => {
     expect(screen.getByRole("link", { name: "Revisar" })).toHaveAttribute("href", "/inbox/1");
   });
 
+  function renderReadyImports() {
+    const title = vi.fn<() => string>(() => "Spare.stl");
+    const first = { ...pendingImport, display_title: "Bracket.stl" };
+    const second = Object.defineProperty({ ...pendingImport, id: 2 }, "display_title", {
+      get: title,
+      enumerable: true,
+    });
+    listPendingImports.mockResolvedValue([first, second]);
+    const app = renderApp(<InboxPage deps={deps} />, { at: "/inbox", routePath: "/inbox" });
+    return { title, first, second, client: app.client };
+  }
+
+  it("skips unchanged import titles when typing a URL", async () => {
+    const { title } = renderReadyImports();
+    await screen.findByText("Spare.stl");
+    await userEvent.click(screen.getByRole("button", { name: "Add URL" }));
+    const input = screen.getByRole("textbox", { name: "Source URL" });
+    title.mockClear();
+    await userEvent.type(input, "https://example.test");
+    expect(input).toHaveValue("https://example.test");
+    expect(title).not.toHaveBeenCalled();
+  });
+
+  it("skips unrelated import titles when selecting a file", async () => {
+    const { title } = renderReadyImports();
+    const box = await screen.findByRole("checkbox", { name: "Select Bracket.stl" });
+    expect(title).toHaveBeenCalled();
+    title.mockClear();
+    await userEvent.click(box);
+    expect(box).toBeChecked();
+    expect(title).not.toHaveBeenCalled();
+  });
+
+  it("updates the label of a selected import after refresh", async () => {
+    const { client, first, second } = renderReadyImports();
+    await userEvent.click(await screen.findByRole("checkbox", { name: "Select Bracket.stl" }));
+    client.setQueryData(inboxKeys.history, [{ ...first, display_title: "Revised.stl" }, second]);
+    expect(await screen.findByRole("checkbox", { name: "Select Revised.stl" })).toBeChecked();
+  });
+
   it("reserves the primary action for Add URL or a selected batch", async () => {
     const readyImport: InboxItem = {
       ...pendingImport,
@@ -290,6 +333,33 @@ describe("InboxPage", () => {
     const retry = screen.getByRole("button", { name: "Retry" });
     await userEvent.setup().click(retry);
     await waitFor(() => expect(retryPendingImport).toHaveBeenCalledWith(2));
+  });
+
+  it("marks a damaged capture while listing the rest", async () => {
+    localStorage.setItem("printstash.locale", "en");
+    vi.mocked(listPendingImports).mockResolvedValue([
+      pendingImport,
+      { ...pendingImport, id: 2, display_title: "Damaged capture", data_unreadable: true },
+    ]);
+
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <I18nProvider>
+          <TestRouter>
+            <InboxPage deps={deps} />
+          </TestRouter>
+        </I18nProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText(
+        "This Pending Import's saved data is damaged, so it can't be imported. Delete it and capture the source again.",
+      ),
+    ).toBeVisible();
+    expect(screen.getAllByRole("heading", { level: 3 })).toHaveLength(2);
   });
 
   it("uses captured metadata in an accessible work queue", async () => {
@@ -384,6 +454,40 @@ describe("InboxPage", () => {
 
     expect(dismissPendingImport).toHaveBeenCalledWith(1);
     expect(await screen.findByText("No imports in the queue")).toBeInTheDocument();
+  });
+
+  it("opens the multipart model a completed import made", async () => {
+    localStorage.setItem("printstash.locale", "en");
+    vi.mocked(listPendingImports).mockResolvedValue([
+      {
+        ...pendingImport,
+        id: 3,
+        state: "completed",
+        resulting_model_id: 12,
+        resulting_multipart_model_id: 5,
+        completed_at: "2026-08-25T00:00:00Z",
+        completion: "complete",
+      },
+    ]);
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <I18nProvider>
+          <TestRouter>
+            <InboxPage deps={deps} />
+          </TestRouter>
+        </I18nProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(await screen.findByRole("tab", { name: /Completed/ }));
+
+    expect(screen.getByRole("link", { name: "Open multipart model" })).toHaveAttribute(
+      "href",
+      "/multipart-models/5",
+    );
   });
 
   it("clears completed jobs without deleting imported models", async () => {
@@ -523,7 +627,7 @@ describe("InboxPage", () => {
         at: "/inbox",
         routes: {
           "GET /api/v1/inbox?include_completed=true": json([pendingImport]),
-          "GET /api/v1/inbox?include_completed=false": json([pendingImport]),
+          "GET /api/v1/inbox/count": json(1),
           "DELETE /api/v1/inbox/1": json(null, 204),
         },
       },
@@ -538,13 +642,16 @@ describe("InboxPage", () => {
         .filter((request) => request.method === "GET")
         .map((request) => request.url)
         .sort(),
-    ).toEqual(["/api/v1/inbox?include_completed=false", "/api/v1/inbox?include_completed=true"]);
+    ).toEqual(["/api/v1/inbox/count", "/api/v1/inbox?include_completed=true"]);
+    app.route({ "GET /api/v1/inbox/count": json(0) });
     await user.click(await screen.findByRole("button", { name: "Delete import" }));
     await user.click(
       within(screen.getByRole("dialog")).getByRole("button", { name: "Delete import" }),
     );
     expect(await screen.findByText("No imports in the queue")).toBeInTheDocument();
-    for (const badge of badges) expect(badge).not.toHaveTextContent("1");
+    await waitFor(() => {
+      for (const badge of badges) expect(badge).not.toHaveTextContent("1");
+    });
     expect(app.requestsWithMethod("DELETE").map((request) => request.url)).toEqual([
       "/api/v1/inbox/1",
     ]);
@@ -618,7 +725,7 @@ describe("InboxPage", () => {
         <BottomNavBar />
         <SidebarNav />
       </>,
-      { routes: { "GET /api/v1/inbox?include_completed=false": json([pendingImport]) } },
+      { routes: { "GET /api/v1/inbox/count": json(1) } },
     );
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
@@ -631,6 +738,11 @@ describe("InboxPage", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(app.requests().filter((request) => request.url.includes("/inbox"))).toHaveLength(2);
+    expect(
+      app
+        .requests()
+        .filter((request) => request.url.includes("/inbox"))
+        .map((request) => request.url),
+    ).toEqual(["/api/v1/inbox/count", "/api/v1/inbox/count"]);
   });
 });

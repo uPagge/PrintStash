@@ -4,12 +4,13 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { History, ScanSearch, SlidersHorizontal } from "lucide-react";
 
 import { CollectionPicker } from "@/components/collection-picker";
+import { formatDateTime } from "@/components/settings/settings-format";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input, inputClasses } from "@/components/ui/input";
-import { currentLocale, uiText } from "@/lib/locale";
+import { uiText } from "@/lib/locale";
 import {
   similarityHistoryOptions,
   similarityModelChoicesOptions,
@@ -51,7 +52,7 @@ function SettingsForm({ initial, readOnly }: { initial: SimilaritySettings; read
   return (
     <form
       aria-label={t("similarity.title")}
-      className="space-y-4 p-4 sm:p-5"
+      className="@container/analysis space-y-4 p-4 sm:p-5"
       onSubmit={(event) => {
         event.preventDefault();
         const session = getSessionVersion();
@@ -75,7 +76,7 @@ function SettingsForm({ initial, readOnly }: { initial: SimilaritySettings; read
       }}
     >
       <fieldset disabled={save.isPending || readOnly} className="space-y-4">
-        <div className="grid gap-4 lg:grid-cols-2 lg:gap-8">
+        <div className="grid gap-4 @min-[40rem]/analysis:grid-cols-2 @min-[40rem]/analysis:gap-8">
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-3 text-sm font-medium">
               <span>{t("similarity.enable")}</span>
@@ -137,7 +138,7 @@ function SettingsForm({ initial, readOnly }: { initial: SimilaritySettings; read
         </div>
         <section className="border-t border-border pt-3">
           <h4 className="text-sm font-medium text-foreground">{t("similarity.advanced")}</h4>
-          <div className="mt-3 grid gap-x-6 gap-y-3 sm:grid-cols-2">
+          <div className="mt-3 grid gap-x-6 gap-y-3 @min-[40rem]/analysis:grid-cols-2">
             <label className="flex items-center justify-between gap-3 text-sm">
               {t("similarity.triangleCap")}
               <Input
@@ -196,7 +197,7 @@ function SettingsForm({ initial, readOnly }: { initial: SimilaritySettings; read
             {t("similarity.classOverrides")}
           </label>
           {overrides && (
-            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <div className="mt-3 grid gap-3 @min-[40rem]/analysis:grid-cols-2">
               {EVIDENCE_CLASSES.map((key) => (
                 <label key={key} className="flex items-center justify-between gap-3 text-sm">
                   <span>
@@ -358,7 +359,9 @@ export function SimilaritySettingsPanel({
         )}
         {status.data && !status.data.enabled && (
           <div className="flex flex-wrap items-center gap-2 border-b bg-muted/30 px-3 py-2 text-xs">
-            <p className="min-w-0 flex-1 text-muted-foreground">{t("similarity.disabledHelp")}</p>
+            <p className="min-w-0 grow basis-48 text-muted-foreground">
+              {t("similarity.disabledHelp")}
+            </p>
             {onOpenSettings && (
               <Button type="button" size="sm" variant="outline" onClick={onOpenSettings}>
                 {t("similarity.openSettings")}
@@ -489,7 +492,7 @@ export function SimilaritySettingsPanel({
             {modelChoices.data?.length === 0 && (
               <p className="text-xs text-muted-foreground">{t("similarity.noModelMatches")}</p>
             )}
-            <ul className="grid gap-2 sm:grid-cols-2">
+            <ul className="grid gap-2 @min-[40rem]/page:grid-cols-2">
               {modelChoices.data?.map((model) => (
                 <li key={model.id}>
                   <label className="flex items-center gap-2 text-sm">
@@ -628,9 +631,7 @@ export function SimilaritySettingsPanel({
                           ? t("similarity.runCollections", { count: run.scope_ids.length })
                           : t("similarity.runSources", { count: run.scope_ids.length })}
                     {" · "}
-                    <time dateTime={run.created_at}>
-                      {new Date(run.created_at).toLocaleString(currentLocale())}
-                    </time>
+                    <time dateTime={run.created_at}>{formatDateTime(run.created_at)}</time>
                   </p>
                   <p className="text-xs text-muted-foreground">
                     {t("similarity.progress", {
@@ -656,7 +657,7 @@ export function SimilaritySettingsPanel({
                       {t("similarity.embeddingProgress", { count: run.counters.embedded })}
                     </p>
                   )}
-                  {run.checkpoint?.embedding_failure_code && (
+                  {run.checkpoint.embedding_failure_code && (
                     <p className="text-xs text-warning">{t("similarity.embeddingSkipped")}</p>
                   )}
                   {run.state === "failed" && (

@@ -1,10 +1,28 @@
 <!-- First line: `Closes #X` if this PR fully resolves the issue (it closes on
 merge; one keyword per issue), or `Refs #X` if it only partially addresses it,
-with a note on what remains. -->
+with a note on what remains.
+
+Read the pull request policy in CONTRIBUTING.md first. A maintainer closes a
+pull request that does not link an accepted issue, without review. -->
+
+## Contribution policy (external contributors)
+
+- [ ] The linked issue was accepted by a maintainer before I opened this PR
+- [ ] This is my only open PR, or a maintainer asked for more
+- [ ] I have read every line of this change and can answer review questions
+- [ ] AI tools used, if any, are named here:
 
 ## Summary
 
 - 
+
+## Visual changes
+
+<!-- For a change people can see: a before/after PNG pair for a layout or
+state, a GIF of up to 15 seconds for an interaction or motion. Drag files
+here, or follow .agents/skills/deliver-printstash/references/visual-evidence.md.
+Use synthetic data only: published images are public and permanent.
+Otherwise write "None" and why. -->
 
 ## Testing
 
@@ -44,7 +62,7 @@ Format: .agents/skills/create-tests/references/testing.md -->
 
 - [ ] Every new test file opens with a contract header saying what it defends
 - [ ] Every new test asserts **one** behaviour — no name contains "and"
-- [ ] No `skip`/`xfail`/`.skip` without an issue URL, and no commented-out tests
+- [ ] Python tests use neither `skip` nor `xfail`. Any frontend `.skip` links to an issue. No commented-out tests.
 - [ ] Every new endpoint has a 401 row and, if it is role-gated, a 403 row
 
 ### Fixtures and factories

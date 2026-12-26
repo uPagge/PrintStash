@@ -1,3 +1,4 @@
+import { versionFiles } from "@/features/library/version-files";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronLeft, RefreshCw } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
@@ -52,7 +53,11 @@ export function SavedRevisionPicker({
   });
   const revisions = browsed.isError
     ? []
-    : (browsed.data?.files.filter((file) => file.file_type === "gcode") ?? []);
+    : browsed.data
+      ? versionFiles(browsed.data.files, browsed.data.active_design_version_id).filter(
+          (file) => file.file_type === "gcode",
+        )
+      : [];
   const revisionTerm = revisionQuery.trim().toLocaleLowerCase();
   const matchingRevisions = revisions.filter((revision) =>
     `${revisionLabel(revision)} ${revision.original_filename}`
@@ -79,15 +84,16 @@ export function SavedRevisionPicker({
         trigger={
           <Button
             id={revisionId}
+            data-menu-trigger
             type="button"
             variant="outline"
-            className="dropdown-field w-full min-w-0 justify-between text-left text-field font-normal"
+            className="dropdown-field w-full min-w-0 justify-between text-left text-field font-normal max-sm:h-auto max-sm:min-h-9 max-sm:whitespace-normal"
             aria-haspopup="dialog"
             aria-expanded={pickerOpen}
             onClick={() => onOpenChange(!pickerOpen)}
           >
             <span
-              className="min-w-0 truncate"
+              className="min-w-0 wrap-anywhere sm:truncate"
               title={
                 file && chosen.data ? `${chosen.data.name} · ${revisionLabel(file)}` : undefined
               }

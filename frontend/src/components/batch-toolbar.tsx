@@ -4,9 +4,12 @@ import { uiText } from "@/lib/locale";
 import { useI18n, useUiLocale } from "@/lib/i18n";
 
 import { useId, useMemo, useState } from "react";
-import { Boxes, FolderInput, Pencil, Plus, Tag, Trash2, X } from "lucide-react";
+import { FolderInput, Pencil, Plus, Tag, Trash2, X } from "lucide-react";
+import { MultipartSet } from "@/components/ui/multipart-set";
 import { CollectionNodeRead, TagRead } from "@/types";
+import { CollectionEditReview } from "@/components/collection-edit-review";
 import { CollectionPicker } from "@/components/collection-picker";
+import { lookupCollectionById } from "@/lib/api/taxonomy";
 import { FormField } from "@/components/ui/form-field";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,6 +17,12 @@ import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { useComboboxNav } from "@/lib/use-combobox-nav";
 import { DURATION, useMountTransition } from "@/lib/overlay";
+
+/** A new name, and the folder as it was when the name was typed. */
+export interface CollectionRename {
+  collection: CollectionNodeRead;
+  name: string;
+}
 
 /**
  * Floating action bar shown when one or more models are selected in the grid.
@@ -42,7 +51,7 @@ export function BatchToolbar({
   canMoveToRoot?: boolean;
   /** target collection path; "" means move to root */
   onMoveSelection: (target: string, parentId: number | null) => void;
-  onRenameCollections: (names: Record<number, string>) => void;
+  onRenameCollections: (renames: CollectionRename[]) => Promise<number[]>;
   onApplyTags: (add: string[], remove: string[]) => void;
   onDeleteSelection: () => void;
   /** Offered for a plain selection of models; opens the multipart dialog with them. */
@@ -53,12 +62,23 @@ export function BatchToolbar({
   const [moveOpen, setMoveOpen] = useState(false);
   const [tagOpen, setTagOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
+  const [renameSession, setRenameSession] = useState(0);
+  const [refusedRenames, setRefusedRenames] = useState<number[]>([]);
   const [deleteOpen, setDeleteOpen] = useState(false);
   // Must match the pill's `duration-fast` transition below.
   const count = modelCount + multipartCount + selectedCollections.length;
   const { mounted, state } = useMountTransition(count > 0, DURATION.fast);
 
   if (!mounted) return null;
+
+  async function rename(renames: CollectionRename[]) {
+    const sent = renames.map(({ collection }) => collection.id);
+    if (selectedCollections.every((collection) => sent.includes(collection.id)))
+      setRenameOpen(false);
+    const refused = await onRenameCollections(renames);
+    setRefusedRenames((current) => [...current.filter((id) => !sent.includes(id)), ...refused]);
+    if (refused.length) setRenameOpen(true);
+  }
 
   return (
     <>
@@ -103,14 +123,17 @@ export function BatchToolbar({
                 disabled={busy}
                 className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted transition-colors disabled:opacity-50"
               >
-                <Boxes className="h-4 w-4 text-muted-foreground" />
+                <MultipartSet className="h-4 w-4 text-muted-foreground" />
                 {t("multipart.groupSelection")}
               </button>
             )}
           {multipartCount === 0 && selectedCollections.length > 0 && (
             <button
               type="button"
-              onClick={() => setRenameOpen(true)}
+              onClick={() => {
+                setRenameSession((session) => session + 1);
+                setRenameOpen(true);
+              }}
               disabled={busy}
               className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted transition-colors disabled:opacity-50"
             >
@@ -159,14 +182,19 @@ export function BatchToolbar({
       )}
 
       <RenameCollectionsDialog
+        key={renameSession}
         open={renameOpen}
         collections={selectedCollections}
+        refused={refusedRenames}
         busy={busy}
-        onClose={() => setRenameOpen(false)}
-        onConfirm={(names) => {
+        onClose={() => {
           setRenameOpen(false);
-          onRenameCollections(names);
+          setRefusedRenames([]);
         }}
+        onConfirm={rename}
+        onReviewed={(id) =>
+          setRefusedRenames((current) => current.filter((refused) => refused !== id))
+        }
       />
 
       <ConfirmModal
@@ -186,7 +214,7 @@ export function BatchToolbar({
               )
             : selectedCollections.length
               ? uiText(
-                  "Folders cannot be restored. Their models can be restored from Trash to the Library root.",
+                  "Folders can be restored from Trash. Their models and documents restore separately, to the Library root.",
                 )
               : uiText("They move to trash and can be restored until purged.")
         }
@@ -273,23 +301,28 @@ function MoveDialog({
 function RenameCollectionsDialog({
   open,
   collections,
+  refused,
   busy,
   onClose,
   onConfirm,
+  onReviewed,
 }: {
   open: boolean;
   collections: CollectionNodeRead[];
+  refused: number[];
   busy: boolean;
   onClose: () => void;
-  onConfirm: (names: Record<number, string>) => void;
+  onConfirm: (renames: CollectionRename[]) => Promise<void>;
+  onReviewed: (id: number) => void;
 }) {
   useUiLocale();
-  const [names, setNames] = useState<Record<number, string>>({});
-  const values = Object.fromEntries(
-    collections.map((collection) => [collection.id, names[collection.id] ?? collection.name]),
+  const [drafts, setDrafts] = useState<Record<number, CollectionRename>>({});
+  const renames = collections.map(
+    (collection) => drafts[collection.id] ?? { collection, name: collection.name },
   );
-  const valid =
-    collections.length > 0 && collections.every((collection) => values[collection.id].trim());
+  const valid = renames.length > 0 && renames.every(({ name }) => name.trim());
+  const draft = (collection: CollectionNodeRead, name: string) =>
+    setDrafts((current) => ({ ...current, [collection.id]: { collection, name } }));
 
   return (
     <Modal
@@ -305,23 +338,41 @@ function RenameCollectionsDialog({
           <Button variant="outline" type="button" onClick={onClose} disabled={busy}>
             {uiText("Cancel")}
           </Button>
-          <Button type="button" onClick={() => onConfirm(values)} disabled={busy || !valid}>
+          <Button
+            type="button"
+            onClick={() => void onConfirm(renames)}
+            disabled={busy || !valid || refused.length > 0}
+          >
             {uiText("Rename")}
           </Button>
         </>
       }
     >
       <div className="max-h-72 space-y-4 overflow-y-auto pr-1">
-        {collections.map((collection) => (
-          <FormField key={collection.id} label={collection.display_path}>
-            <Input
-              value={values[collection.id]}
-              onChange={(event) =>
-                setNames((current) => ({ ...current, [collection.id]: event.target.value }))
-              }
-              maxLength={100}
-            />
-          </FormField>
+        {renames.map(({ collection, name }) => (
+          <div key={collection.id} className="space-y-2">
+            <FormField label={collection.display_path}>
+              <Input
+                value={name}
+                onChange={(event) => draft(collection, event.target.value)}
+                maxLength={100}
+              />
+            </FormField>
+            {refused.includes(collection.id) && (
+              <CollectionEditReview
+                busy={busy}
+                read={async (signal) =>
+                  (await lookupCollectionById(collection.id, { signal })).collection
+                }
+                show={(latest) => <p className="wrap-anywhere">{latest.name}</p>}
+                onUseLatest={(latest) => {
+                  draft(latest, latest.name);
+                  onReviewed(collection.id);
+                }}
+                onSaveDraft={(latest) => onConfirm([{ collection: latest, name }])}
+              />
+            )}
+          </div>
         ))}
       </div>
     </Modal>

@@ -1,4 +1,11 @@
-import { inboxFiles, inboxProviderLabel } from "./inbox-summary";
+import {
+  inboxCanGroup,
+  inboxFiles,
+  inboxProfileCount,
+  inboxProviderLabel,
+  inboxResultPath,
+  inboxRetryScope,
+} from "./inbox-summary";
 import { ProfileFacts } from "@/components/model-detail/profile-facts";
 import { CaptureSourceSummary } from "@/components/model-detail/source-summary";
 import { useTaxonomyCommands } from "@/features/library/taxonomy";
@@ -35,7 +42,9 @@ import { useRouter } from "@/lib/navigation";
 import { useCollectionLookupById } from "@/lib/queries";
 import { getSessionVersion, requireSessionVersion } from "@/lib/session-transport";
 import { toast } from "@/lib/toast";
+import type { PendingImportUpdate } from "@/lib/api/inbox";
 import type { CollectionNodeRead, InboxItem } from "@/types";
+import type { InboxGrouping } from "@/types/inbox";
 import { safeHttpUrl } from "@/components/model-detail/source-url";
 
 export interface InboxDetailApi {
@@ -101,6 +110,75 @@ function capturedTitle(item: InboxItem): string | null {
   return item.display_title?.trim() || null;
 }
 
+function ReviewOption({
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="grid cursor-action grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 text-sm">
+      <Checkbox checked={checked} onChange={() => onChange(!checked)} ariaLabel={label} />
+      <span className="min-w-0">
+        <span className="block font-medium">{label}</span>
+        <span className="mt-0.5 block text-muted-foreground">{hint}</span>
+      </span>
+    </label>
+  );
+}
+
+function GroupingOptions({
+  grouping,
+  hasProfiles,
+  onChange,
+}: {
+  grouping: InboxGrouping;
+  hasProfiles: boolean;
+  onChange: (grouping: InboxGrouping) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="space-y-3 border-t border-border px-5 py-4">
+      <ReviewOption
+        label={t("inbox.group")}
+        hint={t("inbox.groupHint")}
+        checked={grouping !== "separate"}
+        onChange={(grouped) => onChange(grouped ? "multipart" : "separate")}
+      />
+      {hasProfiles && grouping !== "separate" && (
+        <div className="pl-9">
+          <ReviewOption
+            label={t("inbox.pieces")}
+            hint={t("inbox.piecesHint")}
+            checked={grouping === "parts"}
+            onChange={(pieces) => onChange(pieces ? "parts" : "multipart")}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ResultLink({ item }: { item: InboxItem }) {
+  const { t } = useI18n();
+  const path = inboxResultPath(item);
+  if (path === null) return null;
+  return (
+    <Button size="sm" asChild>
+      <Link href={path}>
+        {item.resulting_multipart_model_id === null
+          ? t("inbox.openModel")
+          : t("inbox.openMultipart")}
+      </Link>
+    </Button>
+  );
+}
+
 export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?: InboxDetailApi }) {
   const { locale, t } = useI18n();
   const { id } = useParams({ strict: false });
@@ -124,6 +202,7 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
     base: InboxItem;
     selected: string[];
     tags: string;
+    grouping: InboxGrouping;
     destination: string;
     pickedCollection: CollectionNodeRead | null;
     collectionName: string;
@@ -143,6 +222,7 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                 : (item.manifest.selected_ids ??
                   (inboxFiles(item).length === 1 ? inboxFiles(item).map((file) => file.id) : [])),
             tags: item.requested_tags.join(", "),
+            grouping: item.grouping,
             destination:
               item.target_collection_id === null
                 ? NEW_COLLECTION
@@ -204,19 +284,20 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
     setSelected((current) =>
       current.includes(fileId) ? current.filter((value) => value !== fileId) : [...current, fileId],
     );
+  const selectedFiles = choices.filter((file) => selected.includes(file.id));
+  const canGroup = inboxCanGroup(item, selectedFiles);
+  const grouping = review?.grouping ?? "separate";
   const saveReview = async (collectionId: number | null, session: number) => {
-    await commands.update.mutateAsync({
-      session,
-      id: item.id,
-      payload: {
-        collection_id: collectionId,
-        tags: tags
-          .split(",")
-          .map((tag) => tag.trim())
-          .filter(Boolean),
-        selected_ids: selected,
-      },
-    });
+    const payload: PendingImportUpdate = {
+      collection_id: collectionId,
+      tags: tags
+        .split(",")
+        .map((tag) => tag.trim())
+        .filter(Boolean),
+      selected_ids: selected,
+    };
+    if (canGroup) payload.grouping = grouping;
+    await commands.update.mutateAsync({ session, id: item.id, payload });
   };
   const resolveDestination = async (session: number): Promise<number | null> => {
     requireSessionVersion(session);
@@ -297,13 +378,16 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
   };
   const title = capturedTitle(item) || item.source_hostname || t("inbox.pendingImport");
   const sourceUrl = item.source_url ? safeHttpUrl(item.source_url) : null;
-  const selectedFiles = choices.filter((file) => selected.includes(file.id));
+  // A damaged item may have no failure code yet; it still cannot be imported.
+  const problem =
+    item.error_code ?? (item.data_unreadable ? "pending_import_data_unreadable" : null);
   const selectedBytes = selectedFiles.reduce((total, file) => total + (file.size ?? 0), 0);
   const allSelected = choices.length > 0 && selected.length === choices.length;
   const collectionNameMissing =
     destination === NEW_COLLECTION && collectionName.trim().length === 0;
   const collectionNameId = `inbox-collection-name-${item.id}`;
   const collectionNameHintId = `${collectionNameId}-hint`;
+  const retryScope = inboxRetryScope(item);
   return (
     <PageContainer>
       {remote.isError && (
@@ -325,11 +409,7 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                 {t("inbox.back")}
               </Link>
             </Button>
-            {item.state === "completed" && item.resulting_model_id && (
-              <Button size="sm" asChild>
-                <Link href={`/models/${item.resulting_model_id}`}>{t("inbox.openModel")}</Link>
-              </Button>
-            )}
+            <ResultLink item={item} />
             {sourceUrl && (
               <Button variant="outline" size="sm" asChild>
                 <a href={sourceUrl} target="_blank" rel="noreferrer">
@@ -383,20 +463,20 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
             </Button>
           </div>
         </div>
-        {item.error_code && (
+        {problem && (
           <div
             role="alert"
             className="mx-5 mb-5 flex flex-wrap items-center gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
           >
             <span className="min-w-0 flex-1">
-              {getErrorMessage(item.error_code)}
+              {getErrorMessage(problem)}
               {item.error_code === "staging_expired" && sourceUrl && (
                 <a className="ml-2 underline" href={sourceUrl} target="_blank" rel="noreferrer">
                   {uiText("Return to the source and capture the files again")}
                 </a>
               )}
             </span>
-            {item.state === "failed" && item.retryable && item.error_code !== "staging_expired" && (
+            {retryScope === "import" && (
               <Button variant="outline" size="xs" onClick={() => void retry()}>
                 <RefreshCw className="h-4 w-4" aria-hidden />
                 {t("inbox.retry")}
@@ -436,12 +516,15 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                 </Button>
               </CardHeader>
               <CardContent className="p-0">
-                <fieldset aria-label={t("inbox.filesToImport")}>
+                <fieldset
+                  aria-label={t("inbox.filesToImport")}
+                  className="@container/files min-w-0"
+                >
                   <div className="divide-y divide-border/70">
                     {choices.map((file) => (
                       <label
                         key={file.id}
-                        className="flex cursor-action items-center gap-3 px-5 py-4 hover:bg-muted/50"
+                        className="grid cursor-action grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 px-5 py-4 hover:bg-muted/50 @min-[24rem]/files:grid-cols-[auto_minmax(0,1fr)_auto]"
                       >
                         <Checkbox
                           checked={selected.includes(file.id)}
@@ -449,14 +532,14 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                           ariaLabel={t("inbox.selectFile", { name: file.name })}
                         />
 
-                        <div className="min-w-0 flex-1 text-sm font-medium">
-                          <span className="block truncate">{file.name}</span>
+                        <div className="min-w-0 text-sm font-medium">
+                          <span className="block wrap-anywhere">{file.name}</span>
                           {item.manifest.schema_version === 3 &&
                             item.manifest.profiles[file.id] && (
                               <ProfileFacts profile={item.manifest.profiles[file.id]} />
                             )}
                         </div>
-                        <span className="shrink-0 text-xs uppercase text-muted-foreground">
+                        <span className="text-xs uppercase text-muted-foreground @max-[24rem]/files:col-start-2">
                           {[file.file_type, file.size === null ? null : formatBytes(file.size)]
                             .filter(Boolean)
                             .join(" · ")}
@@ -465,6 +548,13 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                     ))}
                   </div>
                 </fieldset>
+                {canGroup && (
+                  <GroupingOptions
+                    grouping={grouping}
+                    hasProfiles={inboxProfileCount(item, selectedFiles) > 1}
+                    onChange={(grouping) => editReview({ grouping })}
+                  />
+                )}
               </CardContent>
             </Card>
 
@@ -582,6 +672,7 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                     size="sm"
                     onClick={() => void importSelected()}
                     disabled={
+                      item.data_unreadable ||
                       selected.length === 0 ||
                       collectionNameMissing ||
                       destination === PICK_COLLECTION
@@ -625,14 +716,11 @@ export default function InboxDetailPage({ api = defaultInboxDetailApi }: { api?:
                     )}
                 </div>
               ))}
-              {item.completion === "partial" &&
-                item.retryable &&
-                item.error_code !== "staging_expired" &&
-                item.results.some((result) => result.state === "failed" && result.retryable) && (
-                  <Button size="sm" variant="outline" onClick={() => void retry()}>
-                    {t("inbox.retryFailedFiles")}
-                  </Button>
-                )}
+              {retryScope === "files" && (
+                <Button size="sm" variant="outline" onClick={() => void retry()}>
+                  {t("inbox.retryFailedFiles")}
+                </Button>
+              )}
             </CardContent>
           </Card>
         )}

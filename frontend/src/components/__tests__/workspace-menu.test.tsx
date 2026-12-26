@@ -25,7 +25,7 @@ function renderMenu(options: RenderAppOptions & { mobile?: boolean } = {}) {
       <KeyboardShortcuts />
       <Location />
     </>,
-    { routes: { "GET /api/v1/inbox": json([]) }, ...rest },
+    { routes: { "GET /api/v1/inbox/count": json(0) }, ...rest },
   );
 }
 async function openMenu(mobile = false) {
@@ -50,10 +50,23 @@ describe("WorkspaceMenu", () => {
       within(menu)
         .getAllByRole("menuitem")
         .map((x) => x.textContent),
-    ).toEqual(["Statistics", "Settings", "Connect MCP", "Docsprintstash.org", "Log out"]);
+    ).toEqual([
+      "Statistics",
+      "Settings",
+      "LanguageEnglish",
+      "Connect MCP",
+      "Getting started",
+      "Docsprintstash.org",
+      "Log out",
+    ]);
+  });
+  it("keeps the setup guide out of a member's menu", async () => {
+    renderMenu({ auth: memberSession() });
+    const menu = await openMenu();
+    expect(within(menu).queryByRole("menuitem", { name: "Getting started" })).toBeNull();
   });
   describe("Connect MCP", () => {
-    const guide = "https://github.com/xiao-villamor/PrintStash/blob/main/docs/mcp.md";
+    const guide = "https://www.printstash.org/en/docs/guides/mcp-clients/";
 
     async function openMcpMenu() {
       const workspace = await openMenu();
@@ -134,7 +147,7 @@ describe("WorkspaceMenu", () => {
       const submenu = await openMcpMenu();
       const claude = within(submenu).getByRole("menuitem", { name: "Claude" });
       await waitFor(() => expect(claude).toHaveAccessibleDescription("Setup guide"));
-      expect(claude).toHaveAttribute("href", `${guide}#claude-web`);
+      expect(claude).toHaveAttribute("href", `${guide}#claude-on-the-web`);
     });
 
     it("waits for the MCP settings before offering the Claude link", async () => {
@@ -178,7 +191,9 @@ describe("WorkspaceMenu", () => {
     it("uses the active locale for the provider chooser", async () => {
       renderMenu({ routes: { "GET /api/v1/config/mcp": json({ url: null }) } });
       const workspace = await openMenu();
-      await userEvent.click(within(workspace).getByRole("menuitemradio", { name: "Español" }));
+      await userEvent.click(within(workspace).getByRole("menuitem", { name: "Language: English" }));
+      const languages = screen.getByRole("menu", { name: "Language" });
+      await userEvent.click(within(languages).getByRole("menuitemradio", { name: "Español" }));
       await userEvent.click(within(workspace).getByRole("menuitem", { name: "Conectar MCP" }));
       const submenu = screen.getByRole("menu", { name: "Conectar MCP" });
       expect(
@@ -255,13 +270,18 @@ describe("WorkspaceMenu", () => {
   it("switches the real locale immediately", async () => {
     renderMenu();
     const menu = await openMenu();
-    await userEvent.click(within(menu).getByRole("menuitemradio", { name: "Español" }));
+    await userEvent.click(within(menu).getByRole("menuitem", { name: "Language: English" }));
+    const languages = screen.getByRole("menu", { name: "Language" });
+    await userEvent.click(within(languages).getByRole("menuitemradio", { name: "Español" }));
     expect(await screen.findByRole("menuitem", { name: "Cerrar sesión" })).toBeVisible();
   });
-  it("opens the shared keyboard help from mobile More", async () => {
+  it("keeps keyboard help off mobile More but available from a keyboard", async () => {
     renderMenu({ mobile: true });
     const menu = await openMenu(true);
-    await userEvent.click(within(menu).getByRole("menuitem", { name: "Keyboard shortcuts" }));
+    expect(within(menu).queryByRole("menuitem", { name: "Keyboard shortcuts" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(menu).not.toBeInTheDocument());
+    await userEvent.keyboard("?");
     expect(screen.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveTextContent(
       "Find and move around",
     );

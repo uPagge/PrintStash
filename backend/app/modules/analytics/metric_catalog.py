@@ -16,6 +16,7 @@ class MetricKind(StrEnum):
     PRINT_OUTCOMES = "print_outcomes"
     SUCCESS_RATE = "success_rate"
     FAILURES_BY_CATEGORY = "failures_by_category"
+    FAILURES_BY_PRINTER = "failures_by_printer"
     PRINT_HOURS = "print_hours"
     PRINT_FILAMENT_KG = "print_filament_kg"
     PRINT_COST = "print_cost"
@@ -87,9 +88,44 @@ class CalendarGrain(StrEnum):
     MONTH = "month"
 
 
+class SortDirection(StrEnum):
+    ASCENDING = "asc"
+    DESCENDING = "desc"
+
+
+class RankingSort(StrEnum):
+    """What a ranking orders its groups by: their name or one of its measures."""
+
+    NAME = "name"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    PRINT_HOURS = "print_hours"
+    FILAMENT_KG = "filament_kg"
+    TOTAL_COST = "total_cost"
+    REVISIONS = "revisions"
+
+
+class RankedSubject(StrEnum):
+    MODEL = "model_id"
+    COLLECTION = "collection_id"
+
+
 class MetricValueKind(StrEnum):
     MEASUREMENT = "measurement"
     RATE = "rate"
+
+
+@dataclass(frozen=True)
+class MetricRanking:
+    """A metric with one group per Model or collection, so its size follows the library.
+
+    A group counts once its *measure* is above zero. Without a measure every
+    group counts, and only names can order them.
+    """
+
+    subject: RankedSubject
+    measure: RankingSort | None
 
 
 @dataclass(frozen=True)
@@ -102,6 +138,7 @@ class MetricDefinition:
     keys: tuple[str, ...]
     outputs: Mapping[str, MetricValueKind]
     default_grain: CalendarGrain | None = None
+    ranking: MetricRanking | None = None
 
 
 # These measures keep their scalar default and also support a calendar query.
@@ -143,6 +180,7 @@ def _metric(
     permission: MetricPermission = MetricPermission.COLLECTION_VIEW,
     filters: frozenset[MetricFilter] = _PRINT_FILTERS,
     query_class: QueryClass = QueryClass.INTERACTIVE,
+    ranking: MetricRanking | None = None,
 ) -> MetricDefinition:
     shape = (
         MetricShape.CALENDAR
@@ -163,6 +201,7 @@ def _metric(
         keys,
         MappingProxyType(outputs),
         calendar,
+        ranking,
     )
 
 
@@ -177,6 +216,10 @@ METRICS: Mapping[MetricKind, MetricDefinition] = MappingProxyType(
         ),
         MetricKind.PRINT_OUTCOMES: _metric(*_OUTCOMES, calendar=CalendarGrain.DAY),
         MetricKind.FAILURES_BY_CATEGORY: _metric("failed", keys=("failure_category",)),
+        # The same failures split by printer, so a cause can say where it comes from.
+        MetricKind.FAILURES_BY_PRINTER: _metric(
+            "failed", keys=("printer_id", "failure_category")
+        ),
         MetricKind.SUCCESS_RATE: _metric(rate="success_rate"),
         MetricKind.PRINT_HOURS: _metric("print_hours"),
         MetricKind.PRINT_FILAMENT_KG: _metric("filament_kg"),
@@ -232,7 +275,10 @@ METRICS: Mapping[MetricKind, MetricDefinition] = MappingProxyType(
             filters=_FLEET_FILTERS,
         ),
         MetricKind.TOP_MODELS: _metric(
-            "completed", source=MetricSource.MODEL_PRINT_COUNTS, keys=("model_id",)
+            "completed",
+            source=MetricSource.MODEL_PRINT_COUNTS,
+            keys=("model_id",),
+            ranking=MetricRanking(RankedSubject.MODEL, RankingSort.COMPLETED),
         ),
         MetricKind.REPRINT_RATE: _metric(
             rate="reprint_rate", source=MetricSource.MODEL_PRINT_COUNTS
@@ -242,14 +288,20 @@ METRICS: Mapping[MetricKind, MetricDefinition] = MappingProxyType(
             source=MetricSource.MODEL_PRINT_COUNTS,
             keys=("model_id",),
             filters=_LIBRARY_FILTERS,
+            ranking=MetricRanking(RankedSubject.MODEL, None),
         ),
-        MetricKind.PRINTED_REVISIONS: _metric("revisions", keys=("model_id",)),
+        MetricKind.PRINTED_REVISIONS: _metric(
+            "revisions",
+            keys=("model_id",),
+            ranking=MetricRanking(RankedSubject.MODEL, RankingSort.REVISIONS),
+        ),
         MetricKind.COLLECTION_TOTALS: _metric(
             *_OUTCOMES,
             "print_hours",
             "filament_kg",
             "total_cost",
             keys=("collection_id",),
+            ranking=MetricRanking(RankedSubject.COLLECTION, RankingSort.COMPLETED),
         ),
         MetricKind.LIBRARY_GROWTH: _metric(
             "artifacts",

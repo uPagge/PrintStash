@@ -1,15 +1,17 @@
 "use client";
 
 import { uiMessage } from "@/lib/locale";
-import { userMessage } from "@/lib/errors";
+import { parseApiError, userMessage } from "@/lib/errors";
 import { uiText } from "@/lib/locale";
 import { useUiLocale } from "@/lib/i18n";
 
 import { useId, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { DragEvent as ReactDragEvent, FormEvent } from "react";
 import { FileCode2, Upload, X } from "lucide-react";
 
 import { addGcodeRevision } from "@/lib/api";
+import { libraryWrite, savedEntry } from "@/lib/library-changes";
 import { createTask, updateTask } from "@/lib/task-center";
 import { toast } from "@/lib/toast";
 import { formatBytes } from "@/lib/format";
@@ -22,15 +24,25 @@ import { cn } from "@/lib/utils";
 import { Localized } from "@/components/ui/localized";
 import { GCODE_ACCEPT, isGcodeFile } from "@/lib/bulk-upload";
 
+function VersionFact({ name }: { name: string }) {
+  return (
+    <>
+      <dt className="text-muted-foreground">{uiText("designVersions.designVersion")}</dt>
+      <dd className="min-w-0 wrap-anywhere">{name}</dd>
+    </>
+  );
+}
 export function AddGcodeRevisionModal({
   modelId,
   modelName,
   currentRecommendedRevision,
   librarySource,
+  designVersion,
   onClose,
   onUploaded,
 }: {
   modelId: number;
+  designVersion?: { id: number; name: string };
   modelName?: string;
   currentRecommendedRevision?: number;
   /** Where the Model's files are indexed from; a read-only one sends the revision to the vault. */
@@ -39,6 +51,7 @@ export function AddGcodeRevisionModal({
   onUploaded: (model: ModelRead) => void;
 }) {
   useUiLocale();
+  const client = useQueryClient();
   const formId = useId();
   const [file, setFile] = useState<File | null>(null);
   const [label, setLabel] = useState("");
@@ -87,12 +100,17 @@ export function AddGcodeRevisionModal({
       if (notes.trim()) form.append("revision_notes", notes.trim());
       form.append("revision_status", "needs_test");
       form.append("is_recommended", String(recommended));
+      if (designVersion) form.append("design_version_id", String(designVersion.id));
       updateTask(taskId, {
         detail: uiMessage("Adding revision to model"),
         status: "running",
         progress: 70,
       });
-      onUploaded(await addGcodeRevision(modelId, form));
+      onUploaded(
+        await libraryWrite(client, savedEntry(client, "model"), () =>
+          addGcodeRevision(modelId, form),
+        ),
+      );
       updateTask(taskId, {
         detail: uiMessage("Revision uploaded"),
         status: "completed",
@@ -101,7 +119,8 @@ export function AddGcodeRevisionModal({
     } catch (e: any) {
       setError(userMessage(e));
       updateTask(taskId, {
-        detail: e.message || uiMessage("Revision upload failed"),
+        // A failed task's detail is a code; the task list words it.
+        detail: parseApiError(e).code,
         status: "failed",
         progress: 100,
       });
@@ -138,6 +157,7 @@ export function AddGcodeRevisionModal({
             <dl className="grid grid-cols-[1fr_2fr] gap-x-4 gap-y-2 bg-plate p-4 text-field">
               <dt className="text-muted-foreground">{uiText("Model")}</dt>
               <dd className="min-w-0 wrap-anywhere">{modelName}</dd>
+              {designVersion && <VersionFact name={designVersion.name} />}
               <dt className="text-muted-foreground">{uiText("Current recommended Revision")}</dt>
               <dd>
                 {currentRecommendedRevision != null

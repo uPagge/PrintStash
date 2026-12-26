@@ -34,7 +34,7 @@ import {
   deletePrinterFile,
   startPrinterFile,
 } from "@/lib/api/printers";
-import type { PrinterRead, StartPrinterFile } from "@/types";
+import type { PrinterFileRead, PrinterRead, StartPrinterFile } from "@/types";
 
 export const printerKeys = {
   all: ["printers"] as const,
@@ -186,11 +186,13 @@ export function printerDetailOptions(id: number | null) {
     staleTime: 30_000,
   });
 }
+export const PRINTER_JOBS_STALE_MS = 30_000;
+
 export function printerJobsOptions(id: number) {
   return queryOptions({
     queryKey: printerKeys.jobs(id),
     queryFn: ({ signal }) => listPrinterJobs(id, 50, { signal }),
-    staleTime: 30_000,
+    staleTime: PRINTER_JOBS_STALE_MS,
   });
 }
 export function printerFilesOptions(id: number) {
@@ -216,7 +218,11 @@ export function printerConfigOptions(id: number) {
 }
 
 /** HTTP state is shared; route snapshots seed only the incarnation that received them. */
-export function usePrinterResources(id: number, initialPrinter?: PrinterRead) {
+export function usePrinterResources(
+  id: number,
+  initialPrinter: PrinterRead | undefined,
+  inspection: "config" | "diagnostics" | null,
+) {
   const session = useSyncExternalStore(onAuthChange, getSessionVersion, getSessionVersion);
   const [initialSession] = useState(session);
   const enabled = isLoggedIn();
@@ -236,9 +242,15 @@ export function usePrinterResources(id: number, initialPrinter?: PrinterRead) {
   const jobs = useQuery({ ...printerJobsOptions(id), enabled: allowed });
   const files = useQuery({ ...printerFilesOptions(id), enabled: allowed });
   const canAdmin = allowed && Boolean(printer?.access.can_admin);
-  const diagnostics = useQuery({ ...printerDiagnosticsOptions(id), enabled: canAdmin });
+  const diagnostics = useQuery({
+    ...printerDiagnosticsOptions(id),
+    enabled: canAdmin && inspection === "diagnostics",
+  });
   const canConfigure = canAdmin && printer?.provider === "moonraker";
-  const config = useQuery({ ...printerConfigOptions(id), enabled: canConfigure });
+  const config = useQuery({
+    ...printerConfigOptions(id),
+    enabled: canConfigure && inspection === "config",
+  });
   const refresh = useCallback(
     async (queryKey: readonly unknown[]) => {
       await client.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
@@ -286,7 +298,12 @@ export function usePrinterResources(id: number, initialPrinter?: PrinterRead) {
 
 type PrinterFileChange =
   | { kind: "sync"; printerId: number; signal: AbortSignal }
-  | { kind: "delete"; printerId: number; fileId: number; signal: AbortSignal }
+  | {
+      kind: "delete";
+      printerId: number;
+      file: Pick<PrinterFileRead, "id" | "delete_etag">;
+      signal: AbortSignal;
+    }
   | { kind: "start"; printerId: number; payload: StartPrinterFile; signal: AbortSignal };
 
 /** Acknowledged file lists replace cancelled obsolete reads, within the caller's view lifetime. */
@@ -315,7 +332,7 @@ export function usePrinterFileMutation() {
         const files =
           change.kind === "sync"
             ? await syncPrinterFiles(change.printerId, { signal: request.signal })
-            : await deletePrinterFile(change.printerId, change.fileId, { signal: request.signal });
+            : await deletePrinterFile(change.printerId, change.file, { signal: request.signal });
         request.assertCurrent();
         await client.cancelQueries({ queryKey: printerKeys.files(change.printerId), exact: true });
         request.assertCurrent();

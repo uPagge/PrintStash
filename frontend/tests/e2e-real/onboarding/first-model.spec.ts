@@ -1,5 +1,7 @@
 /* A fresh installation reaches its first Models using only browser controls. */
 import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { seedEnvironment } from "../../../scripts/playwright-installation";
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import { brandMarkOutline } from "../../../src/components/brand-geometry";
 import { collapseNavigationSidebar, gcodeFor } from "../util";
@@ -29,7 +31,7 @@ test.describe("Browser onboarding", () => {
     await page.goto("/setup");
     await page.getByLabel("Usuario", { exact: true }).fill("first-owner");
     const mark = page.getByRole("banner").locator(`path[d="${brandMarkOutline}"]`);
-    await expect(mark).toHaveCSS("fill", "rgb(241, 244, 250)");
+    await expect(mark).toHaveCSS("fill", "rgb(250, 250, 250)");
 
     const frame = page.getByRole("region", { name: "Bienvenido a PrintStash" });
     const progress = page.getByRole("list", { name: "Progreso de configuración" });
@@ -37,7 +39,21 @@ test.describe("Browser onboarding", () => {
     const password = page.getByLabel("Contraseña", { exact: true });
     const confirmation = page.getByLabel("Confirmar contraseña", { exact: true });
 
-    await expect(progress.getByRole("listitem")).toHaveCount(4);
+    await expect(progress.getByRole("listitem")).toHaveCount(5);
+    // Every step label, the longest being "Almacenamiento", stays on one line.
+    const stepBounds = await progress
+      .getByRole("listitem")
+      .evaluateAll((items) => items.map((item) => item.getBoundingClientRect()));
+    expect(new Set(stepBounds.map((bounds) => bounds.top)).size).toBe(1);
+    expect(new Set(stepBounds.map((bounds) => bounds.height)).size).toBe(1);
+    const labelLines = await progress.getByRole("listitem").evaluateAll((items) =>
+      items.map((item) => {
+        const label = document.createRange();
+        label.selectNodeContents(item.lastElementChild!);
+        return new Set([...label.getClientRects()].map((line) => line.top)).size;
+      }),
+    );
+    expect(labelLines).toEqual([1, 1, 1, 1, 1]);
     await expect(progress.locator('[aria-current="step"]')).toHaveText(/Cuenta/);
     await expectCenteredSetupCard(frame);
     const passwordBounds = (await password.boundingBox())!;
@@ -57,7 +73,7 @@ test.describe("Browser onboarding", () => {
     await expectCenteredSetupCard(frame);
     await page.getByRole("button", { name: "Cambiar tema" }).click();
     await expect(page.locator("html")).not.toHaveClass(/dark/);
-    await expect(mark).toHaveCSS("fill", "rgb(20, 25, 35)");
+    await expect(mark).toHaveCSS("fill", "rgb(23, 23, 23)");
     await expect(next).toBeInViewport();
     await page.screenshot({ path: testInfo.outputPath("storage-es-light.png") });
   });
@@ -68,8 +84,8 @@ test.describe("Browser onboarding", () => {
       : "reaches its first Model entirely through browser controls",
     async ({ page }, testInfo) => {
       test.setTimeout(240_000);
-      const sourcePath = `/tmp/printstash-onboarding-${process.env.PLAYWRIGHT_ONBOARDING_API_PORT ?? "8431"}/existing-models`;
-      await mkdir(sourcePath, { recursive: true });
+      const sourcePath = join(seedEnvironment(process.env).VAULT_DATA_ROOT, "existing-models");
+      await mkdir(sourcePath);
       await writeFile(
         `${sourcePath}/Connected model.stl`,
         "solid connected\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid connected\n",
@@ -127,6 +143,18 @@ test.describe("Browser onboarding", () => {
         fullPage: true,
       });
       await page.getByRole("button", { name: "Continue", exact: true }).press("Enter");
+      await expect(page.getByRole("heading", { name: "Save printer readings" })).toBeFocused();
+      await expect(
+        page.getByRole("list", { name: "Setup progress" }).locator('[aria-current="step"]'),
+      ).toHaveText(/Telemetry/);
+      const record = page.getByRole("switch", { name: "Save printer readings" });
+      await expect(record).toHaveAttribute("aria-checked", "false");
+      await record.press("Space");
+      await expect(record).toHaveAttribute("aria-checked", "true");
+      await page.getByRole("radio", { name: /^15 seconds/ }).check();
+      await expectCenteredSetupCard(frame);
+      await page.screenshot({ path: testInfo.outputPath("telemetry-desktop.png"), fullPage: true });
+      await page.getByRole("button", { name: "Continue", exact: true }).press("Enter");
       await expect(
         page.getByRole("heading", { name: "Review before creating your account" }),
       ).toBeVisible();
@@ -134,6 +162,11 @@ test.describe("Browser onboarding", () => {
       await expect(summary.getByText("Sage", { exact: true })).toBeVisible();
       await expect(summary.getByText("Off", { exact: true })).toBeVisible();
       await expect(summary.getByText("6 views · top and bottom")).toBeVisible();
+      const telemetrySummary = summary
+        .locator("section")
+        .filter({ has: page.getByRole("heading", { name: "Telemetry" }) });
+      await expect(telemetrySummary.getByText("On", { exact: true })).toBeVisible();
+      await expect(telemetrySummary.getByText("15 seconds", { exact: true })).toBeVisible();
       await expectCenteredSetupCard(frame);
       await page.screenshot({ path: testInfo.outputPath("review-desktop.png"), fullPage: true });
       let accountRequests = 0;
@@ -169,6 +202,11 @@ test.describe("Browser onboarding", () => {
       }
       await expect(page).toHaveURL(/\/getting-started$/);
       await expect(page.getByRole("button", { name: "Upload my first files" })).toBeVisible();
+      await collapseNavigationSidebar(page);
+      await page.getByRole("link", { name: "Materials", exact: true }).click();
+      await expect(page.getByText("Spoolman is turned off.", { exact: true })).toBeVisible();
+      await page.goBack();
+      await expect(page).toHaveURL(/\/getting-started$/);
       const config = await page.request.get("/api/v1/config");
       expect(config.ok()).toBe(true);
       expect(await config.json()).toMatchObject({
@@ -176,6 +214,13 @@ test.describe("Browser onboarding", () => {
         preview_floor_grid: false,
         derivatives_previews_enabled: true,
         derivatives_previews_include_poles: true,
+      });
+      const sampling = await page.request.get("/api/v1/analytics/telemetry/sampling");
+      expect(sampling.ok()).toBe(true);
+      expect(await sampling.json()).toMatchObject({
+        enabled: true,
+        interval: "15s",
+        source: "settings",
       });
       await collapseNavigationSidebar(page);
       await page.screenshot({
@@ -187,6 +232,10 @@ test.describe("Browser onboarding", () => {
           .getByRole("navigation", { name: "Breadcrumbs" })
           .getByRole("link", { name: "Library" }),
       ).toHaveAttribute("href", "/");
+      await expect(page.getByRole("link", { name: "Save printer readings" })).toHaveAttribute(
+        "href",
+        "/setup-telemetry",
+      );
       await page.getByRole("link", { name: "Customize previews" }).click();
       await expect(page).toHaveURL(/\/setup-appearance$/);
       await expect(page.getByRole("heading", { name: "Customize previews" })).toBeVisible();

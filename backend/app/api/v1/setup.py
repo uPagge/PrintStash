@@ -18,18 +18,21 @@ from printstash_core.mesh.preview_profile import PreviewAppearance, PreviewLook
 from sqlmodel import Session, select
 
 from app.api import setup_session
-from app.api.session_cookie import set_session_cookie
+from app.api.admission import RequestLimit
 from app.core.config import settings
-from app.core.ratelimit import rate_limit
+from app.core.logging import get_logger
 from app.core.security import require_auth, require_superuser
+from app.core.session_cookie import set_session_cookie
 from app.db.models import SystemConfig, User
 from app.db.session import get_session
+from app.db.stored_ids import stored_id
 from app.modules.administration import (
     runtime_config,
     setup_bootstrap,
     setup_policy,
     setup_storage,
 )
+from app.modules.analytics.telemetry_sampling import read_sampling
 from app.modules.derivatives.policy import (
     SettingName,
     effective_setting,
@@ -46,10 +49,12 @@ from app.schemas.setup import (
     SetupStatus,
     SetupStorageCheck,
     SetupStorageRequest,
+    SetupTelemetryStatus,
     UnavailableReason,
 )
 
 router = APIRouter(prefix="/setup", tags=["setup"])
+logger = get_logger(__name__)
 
 
 def _unavailable(hostname: str) -> tuple[UnavailableReason | None, list[str] | None]:
@@ -99,8 +104,16 @@ def get_status(
             unavailable_variables=variables,
             observed_host=hostname,
         )
-    provider_config = runtime_config.get_sanitized_storage_provider(session)
+    provider_config: tuple[str, dict[str, object] | None] | None
+    try:
+        provider_config = runtime_config.get_sanitized_storage_provider(session)
+    except runtime_config.StoredProviderUnreadable as exc:
+        # Setup submits a full provider, so an unreadable row only loses the
+        # prefill; the log carries the cause.
+        logger.exception("stored provider configuration is unreadable")
+        provider_config = (exc.provider, None)
     appearance = render_appearance(config)
+    sampling = read_sampling(config)
     preview_mode = SetupPreviewMode.SINGLE
     if effective_setting(config, SettingName.PREVIEWS):
         preview_mode = (
@@ -116,6 +129,11 @@ def get_status(
             preview_look=appearance.look, preview_floor_grid=appearance.floor_grid
         ),
         preview_mode=preview_mode,
+        telemetry_sampling=SetupTelemetryStatus(
+            enabled=sampling.enabled,
+            interval=sampling.interval,
+            available=sampling.available,
+        ),
         # The deployment's own paths (VAULT_DATA_ROOT and any override), not a
         # later runtime edit: what a blank field means on a fresh install.
         default_data_dir=str(settings.frozen.data_dir),
@@ -141,7 +159,7 @@ def get_status(
 @router.post(
     "/session",
     response_model=SetupSessionResponse,
-    dependencies=[Depends(rate_limit(30, 60))],
+    dependencies=[Depends(RequestLimit("setup.session", 30))],
 )
 def begin_setup(
     request: Request, response: Response, session: Session = Depends(get_session)
@@ -153,7 +171,7 @@ def begin_setup(
     "/preview-example",
     response_class=Response,
     responses={200: {"content": {"image/webp": {}}}},
-    dependencies=[Depends(rate_limit(40, 60))],
+    dependencies=[Depends(RequestLimit("setup.preview", 40))],
 )
 def preview_example(
     look: PreviewLook,
@@ -175,7 +193,7 @@ def preview_example(
 @router.post(
     "/check-storage",
     response_model=SetupCheckResponse,
-    dependencies=[Depends(rate_limit(20, 60))],
+    dependencies=[Depends(RequestLimit("setup.storage", 20))],
 )
 def check_storage(
     body: SetupStorageRequest, request: Request, session: Session = Depends(get_session)
@@ -220,7 +238,7 @@ def prepare_storage(
     "",
     response_model=SetupResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(rate_limit(20, 60))],
+    dependencies=[Depends(RequestLimit("setup.complete", 20))],
 )
 def complete_setup(
     body: SetupRequest,
@@ -238,15 +256,16 @@ def complete_setup(
         session.rollback()
         raise
     user = ownership.user
+    user_id = stored_id(user)
     token = create_access_token(
-        user.id, user.username, scope="admin", auth_version=user.auth_version
+        user_id, user.username, scope="admin", auth_version=user.auth_version
     )
     setup_session.clear(response, request)
     set_session_cookie(response, token)
     response.headers["Cache-Control"] = "no-store"
     return SetupResponse(
         configured=True,
-        user_id=user.id,
+        user_id=user_id,
         username=user.username,
         storage_backend=str(settings.storage_backend),
         storage_provider=(body.storage_provider or str(settings.storage_backend)),

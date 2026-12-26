@@ -4,6 +4,7 @@ import type { LibraryEntry } from "@/features/library/navigation-state";
 import { LibraryItemLink } from "@/features/library/navigation";
 import { useMultipartPublication } from "@/features/library/multipart";
 import { useLibraryStar } from "@/features/library/mutations";
+import { isUnknownOutcome, writeFailure } from "@/lib/errors";
 import { uiText } from "@/lib/locale";
 import { useUiLocale, useI18n } from "@/lib/i18n";
 import { LibraryCardSelection } from "@/components/library-card-selection";
@@ -65,7 +66,12 @@ export function MultipartModelCard({
     try {
       await starMutation.mutateAsync({ kind: "multipart", id: item.id, starred: !starred });
     } catch (cause) {
-      if (isCurrent()) toast.error(multipartError(cause, t, "multipart.favoriteError"));
+      if (isCurrent())
+        toast.error(
+          isUnknownOutcome(cause)
+            ? writeFailure(cause)
+            : multipartError(cause, t, "multipart.favoriteError"),
+        );
     }
   }
 
@@ -104,7 +110,7 @@ export function MultipartModelCard({
             }}
             data-favorites={favorites || undefined}
             className={cn(
-              `${origin ? "" : "animate-card-in"} ${arriving ? "animate-card-arrive" : ""} library-model-card group group/selection-card relative flex h-full min-w-0 max-w-full flex-col overflow-hidden rounded-md border border-border bg-card text-card-foreground transition-[border-color,box-shadow,scale] duration-press ease-out hover:border-border-strong active:scale-[0.99] motion-reduce:active:scale-100 `,
+              `${origin ? "" : "animate-card-in"} ${arriving ? "animate-card-arrive" : ""} library-model-card group group/selection-card relative flex h-full min-w-0 max-w-full flex-col overflow-hidden rounded-md border border-border bg-card text-card-foreground transition-[border-color,box-shadow,scale] duration-press ease-out active:scale-[0.99] motion-reduce:active:scale-100 `,
               selected && "bg-accent text-accent-foreground",
             )}
           >

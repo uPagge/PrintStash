@@ -10,8 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getBusinessSeries,
   getFleetHistory,
+  getMetricReport,
   getTelemetrySeries,
   saveTelemetryRetention,
+  saveTelemetrySampling,
 } from "@/lib/api/analytics";
 
 import { fetchMock, lastBody, lastCall, respondWith } from "./_wire";
@@ -148,5 +150,55 @@ describe("saveTelemetryRetention", () => {
       expected,
       confirm_reduction: true,
     });
+  });
+});
+
+describe("saveTelemetrySampling", () => {
+  it("writes the whole choice", async () => {
+    await saveTelemetrySampling({ enabled: false, interval: "60s" });
+
+    expect(lastCall().url).toBe("/api/v1/analytics/telemetry/sampling");
+    expect(lastCall().init.method).toBe("PUT");
+    expect(lastBody()).toEqual({ enabled: false, interval: "60s" });
+  });
+});
+
+describe("getMetricReport", () => {
+  it("reads one metric over a period for one printer", async () => {
+    await getMetricReport(
+      "failures_by_category",
+      { from: "2026-03-01T00:00:00Z", to: "2026-04-01T00:00:00Z", printer: "3" },
+      new AbortController().signal,
+    );
+
+    expect(query()).toEqual({
+      path: "/api/v1/analytics/metrics/failures_by_category",
+      params: { from: "2026-03-01T00:00:00Z", to: "2026-04-01T00:00:00Z", printer_id: "3" },
+    });
+  });
+
+  it("reads all history without bounds", async () => {
+    await getMetricReport("failures_by_category", {}, new AbortController().signal);
+
+    expect(query().params).toEqual({});
+  });
+
+  it("asks for the first groups in the metric's own order", async () => {
+    await getMetricReport("top_models", {}, new AbortController().signal, {
+      limit: 8,
+      direction: "desc",
+    });
+
+    expect(query().params).toEqual({ limit: "8", direction: "desc" });
+  });
+
+  it("asks for the first groups by another column", async () => {
+    await getMetricReport("collection_totals", {}, new AbortController().signal, {
+      limit: 8,
+      sortBy: "total_cost",
+      direction: "asc",
+    });
+
+    expect(query().params).toEqual({ limit: "8", sort_by: "total_cost", direction: "asc" });
   });
 });

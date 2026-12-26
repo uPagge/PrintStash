@@ -6,7 +6,7 @@ import type { EditingBase } from "@/types/editing";
 import { PageFailure } from "@/components/page-failure";
 import { deleteLibraryMultipart, useMultipartPublication } from "@/features/library/multipart";
 import { getSessionVersion, requireSessionVersion } from "@/lib/session-transport";
-import { ApiError } from "@/lib/errors";
+import { ApiError, isUnknownOutcome } from "@/lib/errors";
 import { uiText } from "@/lib/locale";
 import { useUiLocale } from "@/lib/i18n";
 
@@ -18,7 +18,6 @@ import {
   CircleX,
   Layers,
   type LucideIcon,
-  Boxes,
   CheckSquare,
   Square,
   ArrowDown,
@@ -26,6 +25,7 @@ import {
   FileText,
   Trash2,
 } from "lucide-react";
+import { MultipartSet } from "@/components/ui/multipart-set";
 
 import { Chip } from "@/components/ui/chip";
 import { Modal } from "@/components/ui/modal";
@@ -66,7 +66,7 @@ import type {
 } from "@/types";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
-import { queryKeys } from "@/lib/query-client";
+import { libraryWrite, savedEntry } from "@/lib/library-changes";
 
 import "./library-items.css";
 import { Count, Cover } from "@/components/multipart-model-presentation";
@@ -448,7 +448,7 @@ function MultipartOverview({
   const cover = model.cover_thumbnail_url ?? coverMember?.thumbnail_url ?? null;
 
   return (
-    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] px-4 py-5 pb-24 sm:px-6 md:pb-6">
+    <div className="@container min-h-0 min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] px-4 py-5 @min-[40rem]/multipart:px-6 md:pb-6">
       {model.description && (
         <p className="mb-5 whitespace-pre-wrap break-words text-sm text-muted-foreground">
           {model.description}
@@ -459,7 +459,7 @@ function MultipartOverview({
         className="mb-4 flex min-w-0 flex-wrap gap-5 rounded-lg border border-border bg-card p-5"
       >
         <div
-          className="library-preview relative h-40 w-full shrink-0 overflow-hidden rounded-lg border border-border sm:w-64"
+          className="library-preview relative h-40 w-full shrink-0 overflow-hidden rounded-lg border border-border @min-[35rem]:w-64"
           title={
             model.cover_image_uploaded
               ? t("multipart.uploadedCover")
@@ -523,15 +523,15 @@ function MultipartOverview({
           )}
         </div>
       </section>
-      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
+      <div className="grid min-w-0 items-start gap-4 @min-[58rem]:grid-cols-[minmax(0,1fr)_360px]">
         <section
           className="min-w-0 overflow-hidden rounded-lg border border-border bg-card"
           aria-labelledby="multipart-overview-parts"
         >
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-5 py-4">
-            <div className="flex min-w-0 flex-1 items-start gap-3">
+            <div className="flex min-w-0 flex-1 basis-60 items-start gap-3">
               <span className="flex h-8 w-8 shrink-0 items-center justify-center bg-muted/70 text-muted-foreground">
-                <Boxes className="h-4 w-4" aria-hidden />
+                <MultipartSet className="h-4 w-4" aria-hidden />
               </span>
               <div>
                 <h2 id="multipart-overview-parts" className="text-sm font-semibold">
@@ -541,7 +541,13 @@ function MultipartOverview({
               </div>
             </div>
             {onEdit && (
-              <Button type="button" variant="outline" size="sm" onClick={onEdit}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-auto min-h-11 whitespace-normal @min-[58rem]:min-h-9"
+                onClick={onEdit}
+              >
                 {t("multipart.edit")}
               </Button>
             )}
@@ -571,7 +577,10 @@ function MultipartOverview({
                     <span className="flex h-5 w-5 shrink-0 items-center justify-center bg-muted text-xs font-semibold text-foreground">
                       {partIndex + 1}
                     </span>
-                    <h3 id={`multipart-overview-part-${part.id}`} className="text-sm font-semibold">
+                    <h3
+                      id={`multipart-overview-part-${part.id}`}
+                      className="wrap-anywhere text-sm font-semibold"
+                    >
                       {part.name}
                     </h3>
                     <span className="text-xs text-muted-foreground">
@@ -584,7 +593,7 @@ function MultipartOverview({
                       <PartReadinessBadge readiness={partReadiness(part)} />
                     </span>
                   </div>
-                  <div className="space-y-3 pl-8">
+                  <div className="space-y-3 @min-[32rem]:pl-8">
                     {part.models.map((member) => (
                       <MemberRow
                         key={
@@ -605,7 +614,7 @@ function MultipartOverview({
             <dl className="grid grid-cols-2 gap-x-5 gap-y-3 px-5 py-4 text-xs">
               <div>
                 <dt className="text-muted-foreground">{t("multipart.collectionLabel")}</dt>
-                <dd className="mt-1 text-sm">
+                <dd className="mt-1 wrap-anywhere text-sm">
                   {model.collection_label || t("multipart.vaultOnly")}
                 </dd>
               </div>
@@ -656,7 +665,7 @@ function MultipartOverview({
                   <li key={guide.id} className="flex items-center justify-between gap-3 px-5 py-3">
                     <Link
                       href={`/documents/${guide.id}`}
-                      className="flex items-center gap-2 py-3 text-sm font-medium transition-colors duration-press hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-w-0 items-center gap-2 py-3 wrap-anywhere text-sm font-medium transition-colors duration-press hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {guide.name}
                     </Link>
@@ -668,7 +677,7 @@ function MultipartOverview({
               </ul>
             )}
           </section>
-          <section className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card p-5">
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-5">
             <h2 className="text-sm font-semibold">{t("build.title")}</h2>
             <Button asChild variant="outline" size="sm">
               <Link href="/builds">{t("build.history")}</Link>
@@ -722,11 +731,11 @@ function PartEditorRow({
   const { t } = useI18n();
   return (
     <fieldset
-      className="min-w-0 overflow-hidden rounded-lg border border-border bg-card"
+      className="@container/part relative min-w-0 overflow-hidden rounded-lg border border-border bg-card"
       aria-labelledby={`multipart-part-${part.id}`}
     >
       <legend className="sr-only">{part.name}</legend>
-      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 border-b border-border bg-muted/30 px-4 py-3 sm:grid-cols-[auto_minmax(0,1fr)_8rem_auto] sm:items-end">
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 border-b border-border bg-muted/30 px-4 py-3 @min-[38rem]/part:grid-cols-[auto_minmax(0,1fr)_8rem_auto] @min-[38rem]/part:items-end">
         <span className="mb-2 flex h-6 w-6 shrink-0 items-center justify-center bg-muted text-xs font-semibold text-foreground">
           {index + 1}
         </span>
@@ -744,7 +753,7 @@ function PartEditorRow({
             placeholder={t("multipart.partNamePlaceholder")}
           />
         </div>
-        <div className="col-start-2 min-w-0 space-y-1 sm:col-start-3 sm:row-start-1">
+        <div className="col-start-2 min-w-0 space-y-1 @min-[38rem]/part:col-start-3 @min-[38rem]/part:row-start-1">
           <label
             htmlFor={`multipart-part-${part.id}-quantity`}
             className="block text-xs leading-4 text-muted-foreground"
@@ -760,7 +769,7 @@ function PartEditorRow({
             onChange={(event) => onQuantity(Number(event.target.value))}
           />
         </div>
-        <div className="col-start-2 flex items-center gap-1 sm:col-start-4 sm:row-start-1">
+        <div className="col-start-2 flex flex-wrap items-center gap-1 @min-[38rem]/part:col-start-4 @min-[38rem]/part:row-start-1">
           <Button
             type="button"
             variant="ghost"
@@ -768,7 +777,7 @@ function PartEditorRow({
             onClick={onMoveUp}
             disabled={index === 0}
             aria-label={`${t("multipart.moveUp")}: ${part.name}`}
-            className="h-11 w-11 sm:h-9 sm:w-9"
+            className="h-11 w-11 @min-[38rem]/part:h-9 @min-[38rem]/part:w-9"
           >
             <ArrowUp className="h-4 w-4" />
           </Button>
@@ -779,7 +788,7 @@ function PartEditorRow({
             onClick={onMoveDown}
             disabled={!canMoveDown}
             aria-label={`${t("multipart.moveDown")}: ${part.name}`}
-            className="h-11 w-11 sm:h-9 sm:w-9"
+            className="h-11 w-11 @min-[38rem]/part:h-9 @min-[38rem]/part:w-9"
           >
             <ArrowDown className="h-4 w-4" />
           </Button>
@@ -789,17 +798,17 @@ function PartEditorRow({
             size="sm"
             onClick={onRemovePart}
             aria-label={`${t("multipart.removePart")}: ${index + 1}`}
-            className="h-auto min-h-9 shrink-0 text-xs"
+            className="h-auto min-h-11 max-w-full whitespace-normal text-xs @min-[38rem]/part:min-h-9"
           >
             {t("multipart.removePart")}
           </Button>
         </div>
       </div>
-      <div className="mx-5 mb-2 mt-3 space-y-3 pl-8">
+      <div className="mx-5 mb-2 mt-3 space-y-4 @min-[34rem]/part:pl-8">
         {part.models.map((model) => (
           <div
             key={model.choice_id ?? `${model.id}-${model.source_file_id ?? "new"}`}
-            className="flex items-center gap-3"
+            className="flex flex-col gap-2 @min-[34rem]/part:flex-row @min-[34rem]/part:items-center @min-[34rem]/part:gap-3"
           >
             <MemberRow model={model} />
             <Button
@@ -808,20 +817,20 @@ function PartEditorRow({
               size="sm"
               onClick={() => onRemoveModel(model.choice_id, model.id)}
               aria-label={`${t("multipart.removeModel")}: ${model.available ? modelLabel(model, t("multipart.unavailable")) : t("multipart.unavailable")}`}
-              className="h-auto min-h-9 shrink-0 whitespace-normal text-right text-xs"
+              className="h-auto min-h-11 max-w-full self-end whitespace-normal text-xs @min-[34rem]/part:min-h-9 @min-[34rem]/part:max-w-44 @min-[34rem]/part:self-center"
             >
               {t("multipart.removeModel")}
             </Button>
           </div>
         ))}
       </div>
-      <div className="px-5 pb-3 pl-13">
+      <div className="px-5 pb-3 @min-[34rem]/part:pl-13">
         <Button
           type="button"
           variant="outline"
           size="sm"
           onClick={onOpenPicker}
-          className="h-11 sm:h-9"
+          className="h-11 @min-[38rem]/part:h-9"
         >
           {t("multipart.addVariant")}
         </Button>
@@ -971,9 +980,9 @@ function MultipartDetail({ id }: { id: number }) {
     setGuideBusy(true);
     setSaveError(null);
     try {
-      const guide = await uploadDocument(file, model.collection_id, undefined, {
-        multipartModelId: model.id,
-      });
+      const guide = await libraryWrite(queryClient, { kind: "documents" }, () =>
+        uploadDocument(file, model.collection_id, undefined, { multipartModelId: model.id }),
+      );
       if (!isCurrent()) return;
       const add = (base: MultipartModelRead) => ({
         ...base,
@@ -993,7 +1002,7 @@ function MultipartDetail({ id }: { id: number }) {
     if (!model || !canEdit || guideBusy || !isCurrent()) return;
     setGuideBusy(true);
     try {
-      await deleteDocument(guideId);
+      await libraryWrite(queryClient, { kind: "documents" }, () => deleteDocument(guideId));
       if (!isCurrent()) return;
       const remove = (base: MultipartModelRead) => ({
         ...base,
@@ -1010,18 +1019,6 @@ function MultipartDetail({ id }: { id: number }) {
     } finally {
       if (isCurrent()) setGuideBusy(false);
     }
-  }
-  function refreshRelated() {
-    if (!isCurrent()) return;
-    // A detail receipt is authoritative. Refresh the other projections without
-    // starting another detail GET that can replace that acknowledgement.
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.multipartModels,
-      predicate: (query) => query.queryKey[1] !== id,
-    });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.tags });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
-    void queryClient.resetQueries({ queryKey: queryKeys.outliner });
   }
   async function applySavedCover(saved: MultipartModelRead, baseVersion: EditingBase) {
     if (!(await publish(saved)) || !isCurrent()) return false;
@@ -1040,7 +1037,6 @@ function MultipartDetail({ id }: { id: number }) {
           }
         : current,
     );
-    refreshRelated();
     return true;
   }
   function editFailed(
@@ -1050,12 +1046,7 @@ function MultipartDetail({ id }: { id: number }) {
     if (cause instanceof ApiError && cause.status === 412) {
       setEditProblem("conflict");
       setReviewed(null);
-    } else if (
-      !(cause instanceof ApiError) ||
-      cause.status === 0 ||
-      cause.status === 408 ||
-      cause.status >= 500
-    ) {
+    } else if (isUnknownOutcome(cause)) {
       setEditProblem("unconfirmed");
       setReviewed(null);
     } else {
@@ -1070,10 +1061,11 @@ function MultipartDetail({ id }: { id: number }) {
     setCoverIntent(command);
     setSaveError(null);
     try {
-      const saved =
+      const saved = await libraryWrite(queryClient, savedEntry(queryClient, "multipart"), () =>
         command.kind === "upload"
-          ? await uploadMultipartModelCover(model.id, command.file, version)
-          : await deleteMultipartModelCover(model.id, version);
+          ? uploadMultipartModelCover(model.id, command.file, version)
+          : deleteMultipartModelCover(model.id, version),
+      );
       if (!(await applySavedCover(saved, version))) return;
       setCoverIntent(null);
       setReviewed(null);
@@ -1107,30 +1099,31 @@ function MultipartDetail({ id }: { id: number }) {
     setBusy(true);
     setSaveError(null);
     try {
-      const saved = await saveMultipartModel(
-        model.id,
-        {
-          name: model.name,
-          description: model.description ?? null,
-          collection_id: model.collection_id,
-          cover_model_id:
-            model.cover_model_id !== null && usedIds.has(model.cover_model_id)
-              ? model.cover_model_id
-              : null,
-          cover_image_url: model.cover_image_url,
-          parts: model.parts.map((part) => ({
-            name: part.name.trim(),
-            quantity: part.quantity,
-            choices: part.models.map((member) => {
-              return { model_id: member.id, choice_id: member.choice_id ?? undefined };
-            }),
-          })),
-        },
-        version,
+      const saved = await libraryWrite(queryClient, savedEntry(queryClient, "multipart"), () =>
+        saveMultipartModel(
+          model.id,
+          {
+            name: model.name,
+            description: model.description ?? null,
+            collection_id: model.collection_id,
+            cover_model_id:
+              model.cover_model_id !== null && usedIds.has(model.cover_model_id)
+                ? model.cover_model_id
+                : null,
+            cover_image_url: model.cover_image_url,
+            parts: model.parts.map((part) => ({
+              name: part.name.trim(),
+              quantity: part.quantity,
+              choices: part.models.map((member) => {
+                return { model_id: member.id, choice_id: member.choice_id ?? undefined };
+              }),
+            })),
+          },
+          version,
+        ),
       );
       requireSessionVersion(session);
       if (!(await publish(saved)) || !isCurrent()) return;
-      refreshRelated();
       setReviewed(null);
       setEditProblem(null);
       setDraft(null);
@@ -1195,7 +1188,9 @@ function MultipartDetail({ id }: { id: number }) {
   async function saveTags(nextTags: string[], signal: AbortSignal, version = model) {
     if (!model || !canEdit || !isCurrent() || signal.aborted || version === null)
       throw new DOMException("Editor retired", "AbortError");
-    const saved = await replaceMultipartModelTags(model.id, nextTags, version);
+    const saved = await libraryWrite(queryClient, savedEntry(queryClient, "multipart"), () =>
+      replaceMultipartModelTags(model.id, nextTags, version),
+    );
     if (!(await publish(saved, signal)) || !isCurrent()) return;
     setDraft((current) =>
       current
@@ -1211,7 +1206,6 @@ function MultipartDetail({ id }: { id: number }) {
           }
         : current,
     );
-    refreshRelated();
     toast.success(t("multipart.tagsSaved"));
   }
   async function reviewTags(signal: AbortSignal): Promise<TagsReview> {
@@ -1223,7 +1217,6 @@ function MultipartDetail({ id }: { id: number }) {
       adopt: async (commandSignal) => {
         if (!(await publish(latest, commandSignal)) || !isCurrent()) return;
         setDraft((current) => (current ? { ...current, tags: latest.tags } : current));
-        refreshRelated();
       },
     };
   }
@@ -1294,7 +1287,7 @@ function MultipartDetail({ id }: { id: number }) {
         ? `/?c=${encodeURIComponent(model.collection)}`
         : "/";
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background">
+    <div className="@container/multipart h-full min-h-0 overflow-y-auto bg-background [@media(height>36rem)]:flex [@media(height>36rem)]:flex-col">
       {error && !denied && (
         <div className="px-4">
           <ReadFailure
@@ -1382,10 +1375,10 @@ function MultipartDetail({ id }: { id: number }) {
         description={t("multipart.deleteDescription")}
         confirmLabel={t("multipart.deleteConfirm")}
       />
-      <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 bg-background px-4 pb-2 pt-6 sm:ps-6 sm:pe-8.5">
-        <div className="flex w-full min-w-0 items-center gap-3 sm:w-auto sm:flex-1 sm:gap-4">
+      <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 bg-background px-4 pb-2 pt-6 @min-[40rem]/multipart:ps-6 @min-[40rem]/multipart:pe-8.5">
+        <div className="flex w-full min-w-0 items-center gap-3 @min-[40rem]/multipart:w-auto @min-[40rem]/multipart:flex-1 @min-[40rem]/multipart:gap-4">
           <div className="min-w-0">
-            <h1 className="break-words text-2xl font-semibold leading-tight text-foreground">
+            <h1 className="text-[clamp(1.125rem,5.5cqi,1.5rem)] leading-tight font-semibold text-balance wrap-anywhere text-foreground">
               {model.name}
             </h1>
             <p className="mt-2 break-words text-sm text-muted-foreground">
@@ -1412,14 +1405,14 @@ function MultipartDetail({ id }: { id: number }) {
           </div>
         </div>
         {isEditing ? (
-          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+          <div className="flex w-full flex-wrap gap-2 @min-[40rem]/multipart:w-auto">
             <Button
               type="button"
               variant="outline"
               size="sm"
               onClick={cancelEditing}
               disabled={busy || coverBusy}
-              className="h-11 sm:h-9"
+              className="h-11 @min-[40rem]/multipart:h-9"
             >
               {t("multipart.cancel")}
             </Button>
@@ -1427,7 +1420,7 @@ function MultipartDetail({ id }: { id: number }) {
               type="button"
               size="sm"
               onClick={() => void save()}
-              className="h-11 sm:h-9"
+              className="h-11 @min-[40rem]/multipart:h-9"
               loading={busy}
               disabled={!canEdit || coverBusy || !model.name.trim() || editProblem !== null}
             >
@@ -1435,10 +1428,10 @@ function MultipartDetail({ id }: { id: number }) {
             </Button>
           </div>
         ) : (
-          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <div className="flex w-full flex-wrap items-center gap-2 @min-[40rem]/multipart:w-auto">
             {canEdit && (
               <>
-                <Button asChild size="sm" className="h-11 sm:h-9">
+                <Button asChild size="sm" className="h-11 @min-[40rem]/multipart:h-9">
                   <Link href={`/builds?multipart=${model.id}`}>{t("build.create")}</Link>
                 </Button>
               </>
@@ -1447,8 +1440,8 @@ function MultipartDetail({ id }: { id: number }) {
         )}
       </header>
       {isEditing ? (
-        <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] px-4 py-5 pb-24 sm:px-6 md:pb-6">
-          <div className="grid min-w-0 items-start gap-5">
+        <div className="@container min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] px-4 py-5 @min-[40rem]/multipart:px-6 md:pb-6">
+          <div className="grid min-w-0 items-start gap-5 @min-[58rem]:grid-cols-[minmax(0,1fr)_360px]">
             <section className="min-w-0 overflow-hidden rounded-lg border border-border bg-card [&>fieldset]:border-x-0 [&>fieldset]:border-t-0">
               <div className="border-b border-border px-5 py-4">
                 <div>
@@ -1520,7 +1513,7 @@ function MultipartDetail({ id }: { id: number }) {
                 </Button>
               </div>
             </section>
-            <aside className="grid min-w-0 gap-5 lg:grid-cols-2">
+            <aside className="grid min-w-0 gap-5">
               <section className="space-y-3 rounded-lg border border-border bg-card p-4">
                 <div>
                   <h2 className="font-semibold">{t("multipart.detailsHeading")}</h2>
@@ -1686,7 +1679,7 @@ function MultipartDetail({ id }: { id: number }) {
                 </div>
               </section>
               <section className="space-y-3 rounded-lg border border-border bg-card p-4">
-                <div className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-start sm:justify-between">
+                <div className="flex flex-col items-stretch gap-3 @min-[34rem]:flex-row @min-[34rem]:items-start @min-[34rem]:justify-between">
                   <div>
                     <h2 className="font-semibold">{t("multipart.guidesHeading")}</h2>
                     <p className="mt-1 text-xs text-muted-foreground">

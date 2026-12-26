@@ -6,7 +6,7 @@ import { useLibraryStartup } from "@/lib/library-startup-context";
 import { useNavigationShell } from "@/lib/navigation-shell";
 import { useCollectionsPane } from "@/lib/collections-pane-context";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   BookmarkPlus,
@@ -85,33 +85,25 @@ export function SavedViewSelector({
   triggerVariant?: "outline" | "ghost";
   railTrigger?: boolean;
 }) {
-  useUiLocale();
+  const locale = useUiLocale();
   const { request: requestStartup } = useLibraryStartup();
   const pane = useCollectionsPane();
   const railExpanded = railTrigger && pane?.open && pane.mode === "views";
-  const { savedViewsRequest, consumeSavedViewsRequest, setSavedViewsOpen } = useNavigationShell();
-  const [localOpen, setLocalOpen] = useState(false);
-  const sidebarAnchor =
-    railExpanded && savedViewsRequest?.kind === "sidebar" ? savedViewsRequest.anchor : null;
-  const open = localOpen || (railTrigger && savedViewsRequest?.kind === "rail") || !!sidebarAnchor;
+  const { savedViewsMenu, requestSavedViews, closeSavedViews, setSavedViewsAvailable } =
+    useNavigationShell();
+  const [standaloneOpen, setStandaloneOpen] = useState(false);
+  const menu = railTrigger ? savedViewsMenu : null;
+  const sidebarAnchor = menu?.kind === "sidebar" ? menu.anchor : null;
+  const open = railTrigger ? menu !== null : standaloneOpen;
   const compactActions = sidebarAnchor !== null && readState.status === "ready" && !views.length;
-  useEffect(() => {
-    if (!railTrigger || !savedViewsRequest) return;
-    if (savedViewsRequest.kind === "sidebar" && !railExpanded) {
-      consumeSavedViewsRequest();
-      return;
-    }
-    requestStartup("saved-views");
-  }, [railTrigger, savedViewsRequest, railExpanded, consumeSavedViewsRequest, requestStartup]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!railTrigger) return;
-    return () => consumeSavedViewsRequest();
-  }, [railTrigger, consumeSavedViewsRequest]);
+    setSavedViewsAvailable(true);
+    return () => setSavedViewsAvailable(false);
+  }, [railTrigger, setSavedViewsAvailable]);
   useEffect(() => {
-    if (!railTrigger) return;
-    setSavedViewsOpen(open);
-    return () => setSavedViewsOpen(false);
-  }, [railTrigger, open, setSavedViewsOpen]);
+    if (open) requestStartup("saved-views");
+  }, [open, requestStartup]);
   const [query, setQuery] = useState("");
   const [recentIds, setRecentIds] = useState<number[]>(readRecent);
   const [editing, setEditing] = useState<SavedViewRead | null>(null);
@@ -128,27 +120,25 @@ export function SavedViewSelector({
   const draftRevision = useRef(0);
   const confirmationRevision = useRef(0);
   const filtered = useMemo(() => {
-    const needle = query.trim().toLocaleLowerCase();
+    const needle = query.trim().toLocaleLowerCase(locale);
     const matches = needle
-      ? views.filter((view) => view.name.toLocaleLowerCase().includes(needle))
+      ? views.filter((view) => view.name.toLocaleLowerCase(locale).includes(needle))
       : views;
     return [...matches].sort((a, b) => {
       const aRecent = recentIds.indexOf(a.id);
       const bRecent = recentIds.indexOf(b.id);
       if (aRecent >= 0 || bRecent >= 0)
         return (aRecent < 0 ? 99 : aRecent) - (bRecent < 0 ? 99 : bRecent);
-      return a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name, locale);
     });
-  }, [query, recentIds, views]);
+  }, [locale, query, recentIds, views]);
   const active = views.find((view) => view.id === activeId);
 
   function setMenuOpen(next: boolean) {
-    if (next) requestStartup("saved-views");
-    setLocalOpen(next);
-    if (!next) {
-      if (railTrigger) consumeSavedViewsRequest();
-      setQuery("");
-    }
+    if (!railTrigger) setStandaloneOpen(next);
+    else if (next) requestSavedViews();
+    else closeSavedViews();
+    if (!next) setQuery("");
   }
 
   function choose(view: SavedViewRead) {
@@ -196,16 +186,17 @@ export function SavedViewSelector({
               aria-haspopup={railTrigger && pane ? undefined : "dialog"}
               aria-label={railTrigger ? uiText("Saved views") : undefined}
               title={railTrigger ? uiText("Saved views") : undefined}
+              aria-pressed={railTrigger ? open : undefined}
               aria-expanded={railExpanded || open}
               aria-controls={railTrigger && pane ? "collections-pane" : undefined}
               onClick={() => {
-                if (railTrigger && pane) {
+                if (railTrigger && pane && menu?.kind !== "rail") {
                   if (railExpanded) pane.toggle();
                   else pane.showSavedViews();
                 } else setMenuOpen(!open);
               }}
               className={cn(
-                "max-w-44",
+                "max-w-56",
                 (open || railExpanded) && "bg-accent text-accent-foreground",
                 railTrigger &&
                   (open || railExpanded) &&

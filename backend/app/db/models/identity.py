@@ -258,6 +258,15 @@ class ShareLink(SQLModel, table=True):
     selected_file_ids_json: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)
     )
+    design_version_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("design_versions.id", ondelete="CASCADE"),
+            nullable=True,
+            index=True,
+        ),
+    )
     access_count: int = Field(default=0)
 
     created_by: Optional[int] = Field(default=None, foreign_key="users.id")
@@ -285,3 +294,27 @@ class McpOAuthRecord(SQLModel, table=True):
         default=None, sa_column=Column(BigInteger, index=True)
     )
     grant_id: str | None = Field(default=None, max_length=64, index=True)
+
+
+class WebSocketTicket(SQLModel, table=True):
+    """Only the digest is stored. A ticket belongs to one login generation."""
+
+    __tablename__ = "websocket_tickets"
+    __audit_exclude__: ClassVar[bool] = True
+
+    digest: str = Field(primary_key=True, max_length=64)
+    user_id: int = Field(foreign_key="users.id", ondelete="CASCADE", index=True)
+    auth_version: int
+    scope: str = Field(max_length=64)
+    expires_at: NaiveDatetime = Field(index=True)
+
+
+class AuthAdmission(SQLModel, table=True):
+    """One accepted request in a shared sliding window, without the client IP."""
+
+    __tablename__ = "auth_admissions"
+    __audit_exclude__: ClassVar[bool] = True
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    bucket: str = Field(max_length=64, index=True)
+    expires_at: NaiveDatetime = Field(index=True)

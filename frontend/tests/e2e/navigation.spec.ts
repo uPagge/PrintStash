@@ -138,6 +138,9 @@ test.describe("desktop workspace quick access", () => {
     await account.click();
     const workspace = page.getByRole("menu", { name: "", exact: true });
     const trigger = workspace.getByRole("menuitem", { name: "Connect MCP" });
+    // An opening menu focuses its first item on the next frame. Wait for it,
+    // or that focus can land between focusing the trigger and the key press.
+    await expect(workspace.getByRole("menuitem").first()).toBeFocused();
     await trigger.press("ArrowRight");
     const submenu = page.getByRole("menu", { name: "Connect MCP" });
     const claude = submenu.getByRole("menuitem", { name: "Claude" });
@@ -200,6 +203,55 @@ test.describe("desktop workspace quick access", () => {
 });
 
 test.describe("desktop Saved views quick access", () => {
+  test("returns focus to Manage without collapsing the saved views panel", async ({ page }) => {
+    await page.goto("/");
+    await collapseNavigationSidebar(page);
+    const rail = page.getByRole("navigation", { name: "Navigation" });
+    const trigger = rail.getByRole("button", { name: "Saved views", exact: true });
+    await trigger.click();
+    const manage = page.getByRole("button", { name: "Manage saved views" });
+    await manage.click();
+    const dialog = page.getByRole("dialog", { name: "Saved views" });
+    await expect(dialog).toBeVisible();
+    await expect(trigger).toHaveAttribute("aria-pressed", "true");
+    await expect(manage).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(manage).toBeFocused();
+    await expect(manage).toHaveAttribute("aria-expanded", "false");
+    await expect(trigger).toHaveAttribute("aria-pressed", "false");
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await manage.click();
+    await expect(dialog).toBeVisible();
+    await trigger.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await trigger.click();
+    await expect(manage).toHaveAttribute("aria-expanded", "false");
+  });
+
+  test("opens the manager once when arriving from another route", async ({ page }) => {
+    await page.goto("/search");
+    await collapseNavigationSidebar(page);
+    const rail = page.getByRole("navigation", { name: "Navigation" });
+    const trigger = rail.getByRole("button", { name: "Saved views", exact: true });
+    await trigger.click();
+    await page.getByRole("button", { name: "Manage saved views" }).click();
+    await expect(page).toHaveURL((url) => url.pathname === "/");
+    const dialog = page.getByRole("dialog", { name: "Saved views" });
+    await expect(dialog).toBeVisible();
+    await expect(trigger).toHaveAttribute("aria-pressed", "true");
+    await page.goBack();
+    await expect(page).toHaveURL((url) => url.pathname === "/search");
+    await expect(dialog).toHaveCount(0);
+    await page.goForward();
+    await expect(page).toHaveURL((url) => url.pathname === "/");
+    await expect(trigger).toHaveAttribute("aria-controls", "collections-pane");
+    await expect(trigger).toHaveAttribute("aria-pressed", "false");
+    await expect(dialog).toHaveCount(0);
+  });
+
   test("opens saved views in the sidebar without covering the Library", async ({ page }) => {
     await page.setViewportSize({ width: 1920, height: 1080 });
     await page.goto("/");
@@ -225,21 +277,49 @@ test.describe("desktop Saved views quick access", () => {
 });
 
 test.describe("language choices", () => {
+  for (const { locale, name, workspace, library } of [
+    { locale: "de", name: "Deutsch", workspace: "Mein Arbeitsbereich", library: "Bibliothek" },
+    { locale: "zh-CN", name: "简体中文", workspace: "我的工作区", library: "模型库" },
+  ]) {
+    test(`keeps the app in ${locale} after a reload`, async ({ page }) => {
+      await page.goto("/");
+      await page.getByRole("button", { name: "My workspace", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Language: English", exact: true }).click();
+      await page
+        .getByRole("menu", { name: "Language", exact: true })
+        .getByRole("menuitemradio", { name, exact: true })
+        .click();
+      await expect(page.getByRole("button", { name: workspace, exact: true })).toBeVisible();
+
+      await page.reload();
+
+      await expect(
+        page.getByRole("heading", { name: library, level: 1, exact: true }),
+      ).toBeVisible();
+      await expect(page.locator("html")).toHaveAttribute("lang", locale);
+    });
+  }
+
   test("changes language from the workspace menu using the keyboard", async ({ page }) => {
     await page.goto("/");
     const trigger = page.getByRole("button", { name: "My workspace", exact: true });
     await trigger.click();
-    const menu = page.getByRole("menu");
-    const english = menu.getByRole("menuitemradio", { name: "English", exact: true });
+    const language = page.getByRole("menuitem", { name: "Language: English", exact: true });
+    await language.focus();
+    await page.keyboard.press("ArrowRight");
+    const picker = page.getByRole("menu", { name: "Language", exact: true });
+    const english = picker.getByRole("menuitemradio", { name: "English", exact: true });
     await expect(english).toHaveAttribute("aria-checked", "true");
     await english.focus();
     await page.keyboard.press("ArrowDown");
-    const spanish = menu.getByRole("menuitemradio", { name: "Español", exact: true });
+    const spanish = picker.getByRole("menuitemradio", { name: "Español", exact: true });
     await expect(spanish).toBeFocused();
     await page.keyboard.press("Enter");
-    await expect(spanish).toHaveAttribute("aria-checked", "true");
+    await expect(
+      page.getByRole("menuitem", { name: "Idioma: Español", exact: true }),
+    ).toBeFocused();
     await page.keyboard.press("Escape");
-    await expect(menu).toHaveCount(0);
+    await expect(page.getByRole("menu")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Mi espacio de trabajo", exact: true }),
     ).toBeFocused();

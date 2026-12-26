@@ -1,20 +1,19 @@
-import { keepPreviousData, useQueries } from "@tanstack/react-query";
+import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { useEffect } from "react";
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 
-import { AnalyticsSparkline } from "@/components/analytics-sparkline";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { inputClasses } from "@/components/ui/input";
+import { Reading } from "@/components/statistics/figure";
+import { StatsPanel } from "@/components/statistics/stats-panel";
+import { bucketFormatter, calendarBuckets } from "@/components/statistics/chart-format";
+import { Held } from "@/components/statistics/held";
+import {
+  OUTCOMES,
+  OutcomesChart,
+  type OutcomeBucket,
+} from "@/components/statistics/outcomes-chart";
+import { TrendChart } from "@/components/statistics/trend-chart";
+import type { TrendPoint } from "@/components/statistics/chart-format";
+import { OptionPicker } from "@/components/ui/option-picker";
+import { RangeSegments } from "@/components/ui/range-segments";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   getBusinessSeries,
@@ -22,33 +21,26 @@ import {
   type BusinessMetricRow,
   type BusinessSeriesFilter,
 } from "@/lib/api/analytics";
+import { formatCurrency } from "@/lib/currency";
 import { followAnalytics } from "@/lib/events";
+import { formatNumber } from "@/lib/format";
 import { currentLocale, uiText } from "@/lib/locale";
 import { usePathname, useRouter, useSearchParams } from "@/lib/navigation";
+import { useCollectionLookupById, usePrinters } from "@/lib/queries";
+import { statsRangeDays, type StatsRange } from "@/lib/stats-range";
+import { cn } from "@/lib/utils";
 import type { PrintStatisticsRead } from "@/types";
 
-const PERIODS = ["7d", "30d", "90d", "1y", "all", "custom"] as const;
 const METRICS: readonly BusinessMetric[] = [
   "print_outcomes",
   "success_rate",
   "print_cost",
   "print_filament_kg",
 ];
-const DAYS = { "7d": 7, "30d": 30, "90d": 90, "1y": 365 };
-const OUTCOMES = [
-  { key: "completed", labelKey: "Completed", color: "var(--chart-1)" },
-  { key: "failed", labelKey: "Failed", color: "var(--chart-4)" },
-  { key: "cancelled", labelKey: "Cancelled", color: "var(--chart-3)" },
-] as const;
-
-function formatBusinessDate(bucket: string) {
-  return new Intl.DateTimeFormat(currentLocale(), {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  }).format(new Date(`${bucket}T00:00:00`));
-}
-
+const STEPS = ["day", "week", "month"] as const;
+type Step = (typeof STEPS)[number];
+/** Longer ranges than this read month by month unless a step is chosen. */
+const DAILY_LIMIT_DAYS = 92;
 function value(row: BusinessMetricRow, name: string) {
   const metric = row.values[name];
   if (!metric) return null;
@@ -56,76 +48,145 @@ function value(row: BusinessMetricRow, name: string) {
   return metric.denominator ? (100 * metric.numerator) / metric.denominator : null;
 }
 
-function MetricPanel({
-  title,
-  rows,
-  measure,
-  suffix,
-}: {
-  title: string;
-  rows: BusinessMetricRow[];
-  measure: string;
-  suffix?: string;
-}) {
-  const data = rows.map((row) => ({
-    bucket: row.keys.bucket,
-    value: value(row, measure),
-    n: row.values[measure]?.n,
+function rowsOf(result: UseQueryResult<Awaited<ReturnType<typeof getBusinessSeries>>>) {
+  return result.data && "rows" in result.data ? result.data.rows : [];
+}
+
+function outcomeBuckets(rows: readonly BusinessMetricRow[], buckets: string[]): OutcomeBucket[] {
+  const known = new Map(rows.map((row) => [row.keys.bucket, row]));
+  return buckets.map((bucket) => {
+    const row = known.get(bucket);
+    const count = (name: string) => (row ? (value(row, name) ?? 0) : 0);
+    return {
+      bucket,
+      completed: count("completed"),
+      failed: count("failed"),
+      cancelled: count("cancelled"),
+    };
+  });
+}
+
+function measurePoints(
+  rows: readonly BusinessMetricRow[],
+  buckets: string[],
+  measure: string,
+  empty: number | null = null,
+): TrendPoint[] {
+  const known = new Map(rows.map((row) => [row.keys.bucket, value(row, measure)]));
+  const measured = [...known.values()].some((reading) => reading !== null);
+  return buckets.map((day) => ({
+    day,
+    current: known.get(day) ?? (known.has(day) || !measured ? null : empty),
   }));
-  const total = data.reduce((sum, item) => sum + (item.n ?? 0), 0);
+}
+
+function OutcomesPanel({ rows, step }: { rows: OutcomeBucket[]; step: Step }) {
+  const formatBucket = bucketFormatter(step);
+  const totals = Object.fromEntries(
+    OUTCOMES.map(({ key }) => [key, rows.reduce((sum, row) => sum + row[key], 0)]),
+  );
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{title}</CardTitle>
-      </CardHeader>
-      <CardContent>
-        <p className="text-xs text-muted-foreground">
-          {uiText("stats.seriesSample", { count: total })}
-        </p>
-        <ResponsiveContainer width="100%" height={220}>
-          <LineChart data={data}>
-            <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
-            <XAxis dataKey="bucket" minTickGap={28} tickFormatter={formatBusinessDate} />
-            <YAxis unit={suffix} />
-            <Tooltip
-              formatter={(numeric) => [numeric, title]}
-              labelFormatter={(label) => {
-                const point = data.find((item) => item.bucket === label);
-                return point ? `${formatBusinessDate(point.bucket)} · n = ${point.n ?? 0}` : "";
-              }}
-            />
-            <Line
-              dataKey="value"
-              stroke="var(--chart-1)"
-              dot={false}
-              connectNulls={false}
-              isAnimationActive={false}
-            />
-          </LineChart>
-        </ResponsiveContainer>
-      </CardContent>
-    </Card>
+    <StatsPanel
+      title={uiText("stats.seriesOutcomes")}
+      status={
+        <ul className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          {OUTCOMES.map(({ key, labelKey, swatch }) => (
+            <li key={key} className="flex items-center gap-1.5">
+              <span aria-hidden className={cn("size-2 rounded-sm", swatch)} />
+              {uiText(labelKey)}
+              <span className="font-mono text-foreground tabular-nums">
+                {formatNumber(totals[key] ?? 0)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      }
+    >
+      <figure aria-label={uiText("stats.seriesOutcomes")} className="m-0 px-4 pt-2 pb-3">
+        <OutcomesChart
+          rows={rows}
+          step={step}
+          label={uiText("stats.seriesOutcomes")}
+          height={280}
+          formatBucket={formatBucket}
+        />
+      </figure>
+    </StatsPanel>
   );
 }
 
-export function StatisticsSeries({ stats }: { stats: PrintStatisticsRead | undefined }) {
+function MeasurePanel({
+  title,
+  summary,
+  points,
+  step,
+  formatValue,
+  domain,
+}: {
+  title: string;
+  /** The whole range in one figure, such as its success rate or total cost; null when unknown. */
+  summary: string | null;
+  points: TrendPoint[];
+  step: Step;
+  formatValue: (value: number) => string;
+  domain?: [number, number];
+}) {
+  return (
+    <StatsPanel
+      title={title}
+      status={
+        summary === null ? (
+          <span className="font-mono text-sm text-muted-foreground">—</span>
+        ) : (
+          <span className="text-foreground">
+            <Reading shown={summary} size="md" />
+          </span>
+        )
+      }
+    >
+      <div className="px-4 pt-2 pb-3">
+        <TrendChart
+          points={points}
+          label={title}
+          comparing={false}
+          seriesLabel={title}
+          formatValue={formatValue}
+          formatBucket={bucketFormatter(step)}
+          domain={domain}
+          step={step}
+          height={208}
+          allowDecimals
+        />
+      </div>
+    </StatsPanel>
+  );
+}
+
+/**
+ * The page's range bucket by bucket, narrowed to one printer, material or
+ * collection. The range comes from the Statistics time picker; the step and
+ * the filters live in the URL beside it.
+ */
+export function StatisticsSeries({
+  range,
+  stats,
+  currency = null,
+}: {
+  range: StatsRange;
+  stats: PrintStatisticsRead | undefined;
+  currency?: string | null;
+}) {
   const params = useSearchParams();
   const pathname = usePathname();
   const router = useRouter();
-  const period = PERIODS.find((option) => option === params.get("range")) ?? "30d";
-  const defaultStep = period === "all" || period === "1y" ? "month" : "day";
-  const step =
-    (["day", "week", "month"] as const).find((item) => item === params.get("step")) ?? defaultStep;
-  const customFrom = params.get("from") ?? "";
-  const customTo = params.get("to") ?? "";
-  const firstDay = new Date(`${customFrom}T00:00:00`);
-  const lastDay = new Date(`${customTo}T00:00:00`);
-  const validCustom =
-    Number.isFinite(firstDay.getTime()) &&
-    Number.isFinite(lastDay.getTime()) &&
-    firstDay <= lastDay;
+  const span = statsRangeDays(range, new Date());
+  const defaultStep: Step =
+    span === null ||
+    (span.through.getTime() - span.start.getTime()) / 86_400_000 >= DAILY_LIMIT_DAYS
+      ? "month"
+      : "day";
+  const step: Step = STEPS.find((item) => item === params.get("step")) ?? defaultStep;
   const getFilters = (): BusinessSeriesFilter => {
-    const now = new Date();
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const weekStart = currentLocale() === "en" ? 6 : 0;
     const filters: BusinessSeriesFilter = {
@@ -133,16 +194,13 @@ export function StatisticsSeries({ stats }: { stats: PrintStatisticsRead | undef
       timezone: tz,
       weekStart,
     };
-    if (period === "custom" && validCustom) {
-      filters.from = firstDay.toISOString();
-      const last = new Date(lastDay);
-      last.setDate(last.getDate() + 1);
-      filters.to = last.toISOString();
-    } else if (period !== "all" && period !== "custom") {
-      const first = new Date(now);
-      first.setDate(first.getDate() - DAYS[period]);
-      filters.from = first.toISOString();
-      filters.to = now.toISOString();
+    // The same whole local days as the overview, so both count the same prints.
+    const days = statsRangeDays(range, new Date());
+    if (days) {
+      const end = new Date(days.through);
+      end.setDate(end.getDate() + 1);
+      filters.from = days.start.toISOString();
+      filters.to = end.toISOString();
     }
     const printer = params.get("printer");
     const collection = params.get("collection");
@@ -152,14 +210,11 @@ export function StatisticsSeries({ stats }: { stats: PrintStatisticsRead | undef
     if (material) filters.material = material;
     return filters;
   };
-  const enabled = period !== "custom" || validCustom;
   const [outcomes, success, cost, filament] = useQueries({
     queries: METRICS.map((metric) => ({
       queryKey: ["business-analytics-series", metric, params.toString(), currentLocale()],
       queryFn: ({ signal }: { signal: AbortSignal }) =>
         getBusinessSeries(metric, getFilters(), signal),
-      placeholderData: keepPreviousData,
-      enabled,
       staleTime: 30_000,
       refetchOnWindowFocus: false,
     })),
@@ -167,7 +222,6 @@ export function StatisticsSeries({ stats }: { stats: PrintStatisticsRead | undef
   const refetchers = [outcomes.refetch, success.refetch, cost.refetch, filament.refetch];
   const [refreshOutcomes, refreshSuccess, refreshCost, refreshFilament] = refetchers;
   useEffect(() => {
-    if (!enabled) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const unsubscribe = followAnalytics(() => {
       clearTimeout(timer);
@@ -180,7 +234,7 @@ export function StatisticsSeries({ stats }: { stats: PrintStatisticsRead | undef
       clearTimeout(timer);
       unsubscribe();
     };
-  }, [enabled, refreshOutcomes, refreshSuccess, refreshCost, refreshFilament]);
+  }, [refreshOutcomes, refreshSuccess, refreshCost, refreshFilament]);
 
   function update(key: string, nextValue: string) {
     const next = new URLSearchParams(params);
@@ -188,172 +242,166 @@ export function StatisticsSeries({ stats }: { stats: PrintStatisticsRead | undef
     else next.delete(key);
     router.replace(`${pathname}?${next}`, { resetScroll: false });
   }
+  const selectedPrinter = params.get("printer") ?? "";
+  const selectedMaterial = params.get("material") ?? "";
+  const selectedCollection = params.get("collection") ?? "";
+  // The pickers list what printed in the range; a chosen one outside it is still named.
+  const printerOptions = (stats?.top_printers ?? []).flatMap((item) =>
+    item.printer_id === null ? [] : [{ value: String(item.printer_id), label: item.name }],
+  );
+  const collectionOptions = (stats?.top_collections ?? []).flatMap((item) =>
+    item.collection_id === null ? [] : [{ value: String(item.collection_id), label: item.name }],
+  );
+  const printerMissing =
+    selectedPrinter !== "" && !printerOptions.some((item) => item.value === selectedPrinter);
+  const collectionMissing =
+    selectedCollection !== "" &&
+    !collectionOptions.some((item) => item.value === selectedCollection);
+  const printers = usePrinters({ enabled: printerMissing });
+  const missingCollection = useCollectionLookupById(
+    collectionMissing ? Number(selectedCollection) : null,
+  );
+  const printerName = printers.data?.find((item) => String(item.id) === selectedPrinter)?.name;
+  if (printerMissing && printerName)
+    printerOptions.push({ value: selectedPrinter, label: printerName });
+  const collectionName = missingCollection.data?.collection.name;
+  if (collectionMissing && collectionName)
+    collectionOptions.push({ value: selectedCollection, label: collectionName });
+  const materials = [
+    ...new Set(
+      stats?.top_filaments.flatMap((item) => (item.material_type ? [item.material_type] : [])) ??
+        [],
+    ),
+  ];
+  if (selectedMaterial && !materials.includes(selectedMaterial)) materials.push(selectedMaterial);
   const filters = [
     {
       key: "printer",
       labelKey: "Printer",
-      options: (stats?.top_printers ?? []).flatMap((item) =>
-        item.printer_id === null ? [] : [{ value: String(item.printer_id), text: item.name }],
-      ),
+      allKey: "stats.seriesAllPrinters",
+      selected: selectedPrinter,
+      options: printerOptions,
     },
     {
       key: "material",
       labelKey: "Material",
-      options: [
-        ...new Set(
-          stats?.top_filaments.flatMap((item) =>
-            item.material_type ? [item.material_type] : [],
-          ) ?? [],
-        ),
-      ].map((text) => ({ value: text, text })),
+      allKey: "stats.seriesAllMaterials",
+      selected: selectedMaterial,
+      options: materials.map((text) => ({ value: text, label: text })),
     },
     {
       key: "collection",
       labelKey: "Collection",
-      options: (stats?.top_collections ?? []).flatMap((item) =>
-        item.collection_id === null ? [] : [{ value: String(item.collection_id), text: item.name }],
-      ),
+      allKey: "stats.seriesAllCollections",
+      selected: selectedCollection,
+      options: collectionOptions,
     },
   ] as const;
   const responses = [outcomes, success, cost, filament];
-  const rowsFrom = (result: typeof outcomes) =>
-    result.data && "rows" in result.data ? result.data.rows : [];
-  const outcomeRows = rowsFrom(outcomes).map((row) => ({
-    bucket: row.keys.bucket,
-    completed: value(row, "completed"),
-    failed: value(row, "failed"),
-    cancelled: value(row, "cancelled"),
-  }));
+  const recorded = responses.flatMap((result) => rowsOf(result).map((row) => row.keys.bucket));
+  const buckets = calendarBuckets(span, step, currentLocale() === "en" ? 6 : 0, recorded);
+  const outcomeRows = outcomeBuckets(rowsOf(outcomes), buckets);
+  // Buckets with nothing recorded add nothing; a range with nothing recorded stays unknown.
+  const sum = (points: TrendPoint[]) => {
+    const known = points.flatMap((point) => (point.current === null ? [] : [point.current]));
+    return known.length ? known.reduce((total, amount) => total + amount, 0) : null;
+  };
+  const completed = outcomeRows.reduce((total, row) => total + row.completed, 0);
+  const decided = completed + outcomeRows.reduce((total, row) => total + row.failed, 0);
+  const successPoints = measurePoints(rowsOf(success), buckets, "success_rate");
+  const costPoints = measurePoints(rowsOf(cost), buckets, "total_cost");
+  const filamentPoints = measurePoints(rowsOf(filament), buckets, "filament_kg", 0);
+  const percent = (rate: number) => formatNumber(rate / 100, { style: "percent" });
+  const money = (amount: number) =>
+    currency === null
+      ? formatNumber(amount, { maximumFractionDigits: 2 })
+      : formatCurrency(amount, currency);
+  const kilograms = (amount: number) =>
+    `${formatNumber(amount, { maximumFractionDigits: amount < 10 ? 2 : 1 })} kg`;
+  const nullable = (amount: number | null, format: (amount: number) => string) =>
+    amount === null ? null : format(amount);
   const ready = responses.some((result) => result.data && "rows" in result.data);
+  const waiting = responses.some((result) => result.isLoading);
   return (
     <section aria-label={uiText("stats.series")} className="space-y-4">
-      <div className="flex flex-wrap gap-3">
-        <label className="grid gap-1 text-xs">
-          {uiText("Range")}
-          <select
-            className={inputClasses}
-            value={period}
-            onChange={(event) => update("range", event.target.value)}
-          >
-            {PERIODS.map((item) => (
-              <option key={item} value={item}>
-                {item === "all" ? uiText("All") : item === "custom" ? uiText("Custom") : item}
-              </option>
-            ))}
-          </select>
-        </label>
-        {period === "custom" && (
-          <>
-            <label className="grid gap-1 text-xs">
-              {uiText("stats.seriesFrom")}
-              <input
-                type="date"
-                className={inputClasses}
-                value={customFrom}
-                onChange={(event) => update("from", event.target.value)}
-              />
-            </label>
-            <label className="grid gap-1 text-xs">
-              {uiText("stats.seriesTo")}
-              <input
-                type="date"
-                className={inputClasses}
-                value={customTo}
-                onChange={(event) => update("to", event.target.value)}
-              />
-            </label>
-          </>
-        )}
-        <label className="grid gap-1 text-xs">
-          {uiText("Step")}
-          <select
-            className={inputClasses}
-            value={step}
-            onChange={(event) => update("step", event.target.value)}
-          >
-            <option value="day">{uiText("stats.seriesDay")}</option>
-            <option value="week">{uiText("stats.seriesWeek")}</option>
-            <option value="month">{uiText("stats.seriesMonth")}</option>
-          </select>
-        </label>
-        {filters.map(({ key, labelKey, options }) => (
-          <label key={key} className="grid gap-1 text-xs">
-            {uiText(labelKey)}
-            <select
-              className={inputClasses}
-              value={params.get(key) ?? ""}
-              onChange={(event) => update(key, event.target.value)}
-            >
-              <option value="">{uiText("All")}</option>
-              {options.map((item) => (
-                <option key={item.value} value={item.value}>
-                  {item.text}
-                </option>
-              ))}
-            </select>
-          </label>
-        ))}
-      </div>
-      {!ready && enabled && responses.some((result) => result.isLoading) && (
-        <Skeleton className="h-52" />
-      )}
-      {!ready && enabled && responses.every((result) => !result.isFetching) && (
-        <p className="text-sm text-muted-foreground">{uiText("stats.seriesUnavailable")}</p>
-      )}
-      {ready && (
-        <div
-          className={
-            responses.some((result) => result.isFetching) ? "space-y-4 opacity-60" : "space-y-4"
-          }
-        >
-          <Card>
-            <CardHeader>
-              <CardTitle>{uiText("stats.seriesOutcomes")}</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <ResponsiveContainer width="100%" height={220}>
-                <BarChart data={outcomeRows}>
-                  <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
-                  <XAxis dataKey="bucket" minTickGap={28} tickFormatter={formatBusinessDate} />
-                  <YAxis allowDecimals={false} />
-                  <Tooltip labelFormatter={(label) => formatBusinessDate(String(label))} />
-                  {OUTCOMES.map(({ key, labelKey, color }) => (
-                    <Bar
-                      key={key}
-                      dataKey={key}
-                      name={uiText(labelKey)}
-                      stackId="outcomes"
-                      fill={color}
-                      isAnimationActive={false}
-                    />
-                  ))}
-                </BarChart>
-              </ResponsiveContainer>
-            </CardContent>
-          </Card>
-          <div className="grid gap-4 lg:grid-cols-3">
-            <MetricPanel
-              title={uiText("stats.seriesSuccess")}
-              rows={rowsFrom(success)}
-              measure="success_rate"
-              suffix="%"
-            />
-            <MetricPanel title={uiText("Cost")} rows={rowsFrom(cost)} measure="total_cost" />
-            <MetricPanel
-              title={uiText("Filament")}
-              rows={rowsFrom(filament)}
-              measure="filament_kg"
-              suffix=" kg"
-            />
-          </div>
-          <div className="max-w-40">
-            <AnalyticsSparkline
-              values={rowsFrom(success).map((row) => value(row, "success_rate"))}
-              label={uiText("stats.seriesSuccess")}
+      <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
+        <div className="space-y-1">
+          <p className="text-sm font-medium">{uiText("Step")}</p>
+          <div className="flex h-9 items-center">
+            <RangeSegments
+              label={uiText("Step")}
+              value={step}
+              options={[
+                { value: "day", label: uiText("stats.seriesDay") },
+                { value: "week", label: uiText("stats.seriesWeek") },
+                { value: "month", label: uiText("stats.seriesMonth") },
+              ]}
+              onChange={(next) => update("step", next)}
             />
           </div>
         </div>
-      )}
+        <span aria-hidden className="hidden h-9 border-l sm:block" />
+        {filters.map(({ key, labelKey, allKey, selected, options }) => (
+          <div key={key} className="w-52">
+            <OptionPicker
+              label={uiText(labelKey)}
+              options={[{ value: "", label: uiText(allKey) }, ...options]}
+              value={selected}
+              onChange={(next) => update(key, next)}
+            />
+          </div>
+        ))}
+      </div>
+      <Held
+        key={`${selectedPrinter}|${selectedMaterial}|${selectedCollection}`}
+        waiting={waiting}
+        placeholder={
+          <div className="space-y-4">
+            <Skeleton className="h-80" />
+            <div className="grid gap-4 lg:grid-cols-3">
+              <Skeleton className="h-64" />
+              <Skeleton className="h-64" />
+              <Skeleton className="h-64" />
+            </div>
+          </div>
+        }
+      >
+        {() =>
+          ready ? (
+            <div className="space-y-4">
+              <OutcomesPanel rows={outcomeRows} step={step} />
+              <div className="grid gap-4 lg:grid-cols-3">
+                <MeasurePanel
+                  title={uiText("stats.seriesSuccess")}
+                  summary={decided ? percent((100 * completed) / decided) : "—"}
+                  points={successPoints}
+                  step={step}
+                  formatValue={percent}
+                  domain={[0, 100]}
+                />
+                <MeasurePanel
+                  title={uiText("Cost")}
+                  summary={nullable(sum(costPoints), money)}
+                  points={costPoints}
+                  step={step}
+                  formatValue={money}
+                />
+                <MeasurePanel
+                  title={uiText("Filament")}
+                  summary={nullable(sum(filamentPoints), kilograms)}
+                  points={filamentPoints}
+                  step={step}
+                  formatValue={kilograms}
+                />
+              </div>
+            </div>
+          ) : (
+            <p className="rounded-lg border bg-card px-4 py-6 text-sm text-muted-foreground">
+              {uiText("stats.seriesUnavailable")}
+            </p>
+          )
+        }
+      </Held>
     </section>
   );
 }

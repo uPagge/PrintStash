@@ -5,7 +5,18 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+import re
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Mapping,
+    Sequence,
+)
+from datetime import UTC, datetime
+from enum import IntEnum
+from math import isfinite
 from pathlib import Path
 from typing import Any, Never, Protocol, cast
 
@@ -13,7 +24,9 @@ from pycentauri.cc2 import CC2Printer
 from pycentauri.client import Printer, PrinterError
 
 from .contracts import PrinterClient, SnapshotCallback
+from .history import HistoryPage, ProviderRun, RunOutcome
 from .models import (
+    CHAMBER_SENSOR,
     Capability,
     ElegooCentauriConfig,
     PrintArtifactFormat,
@@ -22,6 +35,7 @@ from .models import (
     ProviderCapabilities,
     ProviderError,
     ProviderId,
+    progress_fraction,
 )
 
 
@@ -29,6 +43,11 @@ class ElegooCentauriError(RuntimeError):
     def __init__(self, detail: str, *, code: str = "provider_transport_error") -> None:
         super().__init__(detail)
         self.code = code
+
+
+class _StartOutcomeUnknown(ElegooCentauriError):
+    def __init__(self) -> None:
+        super().__init__("dispatch_outcome_unknown", code="dispatch_outcome_unknown")
 
 
 # Allow time for pycentauri's fallback status poll before declaring an outage.
@@ -45,19 +64,188 @@ ELEGOO_CENTAURI_CAPABILITIES = ProviderCapabilities(
             Capability.LIVE_STATUS,
             Capability.SERVER_INFO,
             Capability.UPLOAD,
+            Capability.PRINT_HISTORY,
         }
     ),
-    support_level="beta",
     accepted_print_formats=frozenset({PrintArtifactFormat.GCODE_TEXT}),
     support_notes=(
         "Centauri Carbon uses local SDCP; Carbon 2 uses local authenticated MQTT.",
         "Upload runs over plain HTTP, independent of the SDCP/MQTT control channel.",
-        "File inventory, deletion, and print-history import remain unavailable.",
+        "Print history is read only while the printer is not printing.",
+        "File inventory and deletion remain unavailable.",
     ),
 )
 
+# SDCP history commands, sent exactly as specified: the Carbon's daemon can
+# crash on a command it does not know.
+_CMD_HISTORY_IDS = 320
+_CMD_HISTORY_DETAIL = 321
+_CC2_METHOD_HISTORY = 1036
+_HISTORY_DETAIL_BATCH = 20
+_CC1_OUTCOMES = {
+    1: RunOutcome.COMPLETED,
+    2: RunOutcome.FAILED,  # SDCP "exceptional"
+    3: RunOutcome.CANCELLED,  # stopped before the last layer
+}
+_CC2_OUTCOMES = {1: RunOutcome.COMPLETED, 2: RunOutcome.CANCELLED}
+_BUSY_STATES = frozenset({"printing", "paused", "busy"})
+
+
+class _PrintStep(IntEnum):
+    """Steps before the first layer, as Elegoo's SDK (elegoo-link) names them."""
+
+    IDLE = 0
+    HOMING = 1
+    CHECKING_FILE = 10
+    CHECKING_PRINTER = 11
+    LEVELLING = 15
+    PREHEATING = 16
+    TESTING_RESONANCE = 17
+    LEVELLED = 19
+    PREHEATED = 20
+    HOMED = 21
+    RESONANCE_TESTED = 22
+
+
+class _CarbonMachine(IntEnum):
+    """SDCP ``CurrentStatus`` values that decide what a step belongs to."""
+
+    IDLE = 0
+    PRINTING = 1
+    RECEIVING_FILE = 2
+
+
+_LIVE_PERIOD_MS = 5000
+_QUESTION_PERIOD_MS = 1000
+
+_CARBON_2_PRINTING = 2
+_CARBON_2_CALIBRATING_PID = 6
+
+
+def _step_state(step: _PrintStep, machine: Collection[int], *, carbon_2: bool) -> str:
+    """What a step says about the bed, read together with the machine state.
+
+    A Carbon keeps showing the last step once it is idle, and both models run
+    the same steps from their menus without a print.
+    """
+    printing = _CARBON_2_PRINTING if carbon_2 else _CarbonMachine.PRINTING
+    if printing in machine:
+        return "printing"
+    if step is _PrintStep.IDLE:
+        return "standby"
+    if carbon_2:
+        return "busy"
+    if not machine:
+        return "printing"
+    if set(machine) <= {_CarbonMachine.IDLE, _CarbonMachine.RECEIVING_FILE}:
+        return "standby"
+    return "busy"
+
+
+def _history_instant(value: object) -> datetime | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not isfinite(value) or value <= 0:
+        return None
+    # SDCP documents seconds; a millisecond value would land millennia ahead.
+    seconds = value / 1000 if value > 100_000_000_000 else value
+    return datetime.fromtimestamp(seconds, tz=UTC)
+
+
+def _history_run(
+    *,
+    run_id: object,
+    name: object,
+    status: object,
+    begin: object,
+    end: object,
+    outcomes: Mapping[int, RunOutcome],
+) -> ProviderRun | None:
+    """One finished task, or None when it lacks an outcome, file, or start."""
+    outcome = (
+        outcomes.get(status)
+        if isinstance(status, int) and not isinstance(status, bool)
+        else None
+    )
+    filename = name.rsplit("/", 1)[-1].strip() if isinstance(name, str) else ""
+    started_at = _history_instant(begin)
+    if outcome is None or not filename or started_at is None:
+        return None
+    finished_at = _history_instant(end)
+    if finished_at is not None and finished_at < started_at:
+        finished_at = None
+    return ProviderRun(
+        filename=filename,
+        started_at=started_at,
+        outcome=outcome,
+        status=str(status),
+        run_id=run_id.strip() if isinstance(run_id, str) and run_id.strip() else None,
+        finished_at=finished_at,
+        total_duration_s=(finished_at - started_at).total_seconds()
+        if finished_at is not None
+        else None,
+    )
+
+
+async def _validated_status(read: Awaitable[object]) -> object:
+    try:
+        return await read
+    except ValueError, TypeError, OverflowError:
+        raise ElegooCentauriError(
+            "Invalid Centauri status", code="provider_invalid_response"
+        ) from None
+
+
+def _reported_progress(
+    status: object, raw: Mapping[str, Any], connection: _CentauriConnection | None
+) -> float | None:
+    info = raw.get("PrintInfo")
+    value = (
+        info.get("Progress")
+        if isinstance(info, Mapping)
+        else getattr(status, "progress", None)
+    )
+    progress = progress_fraction(value)
+    if "_cc2" in raw and value == 0:
+        result = getattr(connection, "_last_full_result", None)
+        if isinstance(result, Mapping):
+            machine = result.get("machine_status")
+            if (
+                getattr(connection, "_latest_status", None) is not status
+                or not isinstance(machine, Mapping)
+                or "progress" not in machine
+            ):
+                return None
+    return progress
+
+
+def _sdcp_data(message: object) -> Mapping[str, Any]:
+    inner = getattr(message, "inner", None)
+    data = inner.get("Data") if isinstance(inner, Mapping) else None
+    return data if isinstance(data, Mapping) else {}
+
+
+def _is_cc2_refusal(error: Exception) -> bool:
+    """Whether the Carbon 2 answered the request itself with an error code.
+
+    pycentauri exposes a rejected start through the error text for method 1020.
+    Unrecognized replies leave the outcome uncertain.
+    """
+    return (
+        isinstance(error, PrinterError)
+        and re.fullmatch(r"CC2 method 1020 returned error_code=[1-9][0-9]*", str(error))
+        is not None
+    )
+
+
+def _acknowledges_start(reply: object) -> bool:
+    ack = _sdcp_data(reply).get("Ack")
+    return isinstance(ack, int) and not isinstance(ack, bool) and ack == 0
+
 
 class _CentauriConnection(Protocol):
+    async def wait_for_mainboard(self) -> str: ...
+
     async def status(self) -> object: ...
 
     def watch(self) -> AsyncIterator[object]: ...
@@ -114,9 +302,22 @@ class ElegooCentauriClient:
         self.access_code = config.access_code
         self.mainboard_id = config.mainboard_id
         self._connector = connector or self._connect
+        self._live_connector = connector or self._connect_live
         self._logger = logger or logging.getLogger(__name__)
 
-    async def _connect(self, enable_control: bool) -> _CentauriConnection:
+    async def _connect_live(self, enable_control: bool) -> _CentauriConnection:
+        """A connection kept open to follow the printer."""
+        return await self._connect(enable_control, push_period_ms=_LIVE_PERIOD_MS)
+
+    async def _connect(
+        self, enable_control: bool, *, push_period_ms: int = _QUESTION_PERIOD_MS
+    ) -> _CentauriConnection:
+        """A connection for one question or command.
+
+        pycentauri waits one push period and a second for the first push, and only
+        then requests the status. A Carbon can take the whole period, or never
+        push, and at the usual five seconds the start stops waiting before that.
+        """
         try:
             if self.model == "elegoo_centauri_carbon_2":
                 if not self.access_code:
@@ -143,6 +344,7 @@ class ElegooCentauriClient:
                     self.host,
                     enable_control=enable_control,
                     mainboard_id=self.mainboard_id,
+                    push_period_ms=push_period_ms,
                 ),
             )
         except ElegooCentauriError:
@@ -200,50 +402,50 @@ class ElegooCentauriClient:
         self._unsupported()
 
     async def query_status(self) -> dict[str, Any]:
-        status = await self._with_connection(
-            False, lambda connection: connection.status()
-        )
-        return {"result": {"status": self.normalize_status(status)}}
+        async def read(connection: _CentauriConnection) -> dict[str, Any]:
+            status = await _validated_status(connection.status())
+            return self.normalize_status(status, connection=connection)
+
+        return {"result": {"status": await self._with_connection(False, read)}}
 
     async def query_snapshot(self) -> PrinterSnapshot:
         return PrinterSnapshot.from_legacy_payload(await self.query_status())
 
     @staticmethod
-    def normalize_status(status: object) -> dict[str, Any]:
+    def normalize_status(
+        status: object, *, connection: _CentauriConnection | None = None
+    ) -> dict[str, Any]:
         print_state = getattr(status, "print_status", None)
         state_map = {
-            0: "standby",
-            1: "standby",
             5: "paused",
             6: "paused",
             7: "cancelled",
             8: "cancelled",
             9: "complete",
-            10: "standby",
-            11: "standby",
             12: "printing",
             13: "printing",
             14: "error",
-            15: "standby",
-            16: "standby",
-            17: "standby",
             18: "printing",
             27: "paused",
             28: "paused",
             29: "paused",
         }
-        state = state_map.get(
-            cast(int, print_state),
-            "standby" if print_state is None else "unknown",
-        )
-        raw_progress = getattr(status, "progress", 0)
-        try:
-            progress = float(raw_progress or 0) / 100.0
-        except TypeError, ValueError:
-            progress = 0.0
-        print_info = getattr(status, "print_info", None)
         raw = getattr(status, "raw", {})
         raw_mapping = raw if isinstance(raw, Mapping) else {}
+        machine = getattr(status, "current_status", None) or []
+        carbon_2 = "_cc2" in raw_mapping
+        if carbon_2 and _CARBON_2_CALIBRATING_PID in machine:
+            state = "busy"
+        elif print_state in _PrintStep:
+            state = _step_state(_PrintStep(print_state), machine, carbon_2=carbon_2)
+        else:
+            state = state_map.get(
+                cast(int, print_state),
+                "standby" if print_state is None else "unknown",
+            )
+        progress = _reported_progress(status, raw_mapping, connection)
+        print_info = getattr(status, "print_info", None)
+        task_id = getattr(print_info, "task_id", None) if print_info else None
         message = raw_mapping.get("Message") or raw_mapping.get("Error") or ""
         return {
             "print_stats": {
@@ -255,8 +457,13 @@ class ElegooCentauriClient:
                     if print_info is not None
                     else None
                 ),
+                # The Carbon's TaskId and the Carbon 2's uuid name one run and
+                # are the IDs its history reports.
+                "run_id": task_id.strip()
+                if isinstance(task_id, str) and task_id.strip()
+                else None,
             },
-            "virtual_sdcard": {"progress": max(0.0, min(1.0, progress))},
+            "virtual_sdcard": {"progress": progress},
             "heater_bed": {
                 "temperature": getattr(status, "temp_bed", None),
                 "target": getattr(status, "temp_bed_target", None),
@@ -265,13 +472,87 @@ class ElegooCentauriClient:
                 "temperature": getattr(status, "temp_nozzle", None),
                 "target": getattr(status, "temp_nozzle_target", None),
             },
-            "temperature_sensor chamber": {
-                "temperature": getattr(status, "temp_chamber", None)
-            },
+            CHAMBER_SENSOR: {"temperature": getattr(status, "temp_chamber", None)},
         }
 
     async def list_files(self) -> list[Mapping[str, Any]]:
         self._unsupported()
+
+    async def print_history(self, *, since: datetime | None, limit: int) -> HistoryPage:
+        """Finished tasks the printer keeps, oldest first.
+
+        Read only while the printer is idle: these commands are untested on
+        every stock firmware, and a daemon crash must not cost a print.
+        """
+        if limit <= 0:
+            raise ValueError("history limit must be positive")
+
+        async def read(connection: _CentauriConnection) -> list[ProviderRun]:
+            state = self.normalize_status(await connection.status())["print_stats"][
+                "state"
+            ]
+            if state in _BUSY_STATES:
+                raise ElegooCentauriError(
+                    "Centauri history is read only while the printer is idle",
+                    code="provider_busy",
+                )
+            if self.model == "elegoo_centauri_carbon_2":
+                return await self._cc2_history(connection)
+            return await self._cc1_history(connection)
+
+        runs = await self._with_connection(False, read)
+        runs = sorted(
+            (run for run in runs if since is None or run.started_at > since),
+            key=lambda run: run.started_at,
+        )
+        return HistoryPage(runs=tuple(runs[:limit]), complete=len(runs) <= limit)
+
+    async def _cc1_history(self, connection: Any) -> list[ProviderRun]:
+        mainboard = await connection.wait_for_mainboard()
+        ids_reply = await connection._request(_CMD_HISTORY_IDS, {}, mainboard)
+        ids = _sdcp_data(ids_reply).get("HistoryData")
+        task_ids: Sequence[object] = ids if isinstance(ids, list) else []
+        task_ids = [task for task in task_ids if isinstance(task, str) and task]
+        runs: list[ProviderRun] = []
+        for offset in range(0, len(task_ids), _HISTORY_DETAIL_BATCH):
+            batch = list(task_ids[offset : offset + _HISTORY_DETAIL_BATCH])
+            reply = await connection._request(
+                _CMD_HISTORY_DETAIL, {"Id": batch}, mainboard
+            )
+            details = _sdcp_data(reply).get("HistoryDetailList")
+            for detail in details if isinstance(details, list) else []:
+                if not isinstance(detail, Mapping):
+                    continue
+                run = _history_run(
+                    run_id=detail.get("TaskId"),
+                    name=detail.get("TaskName"),
+                    status=detail.get("TaskStatus"),
+                    begin=detail.get("BeginTime"),
+                    end=detail.get("EndTime"),
+                    outcomes=_CC1_OUTCOMES,
+                )
+                if run is not None:
+                    runs.append(run)
+        return runs
+
+    async def _cc2_history(self, connection: Any) -> list[ProviderRun]:
+        result = await connection._cc2_request(_CC2_METHOD_HISTORY, {})
+        tasks = result.get("history_task_list") if isinstance(result, Mapping) else None
+        runs: list[ProviderRun] = []
+        for task in tasks if isinstance(tasks, list) else []:
+            if not isinstance(task, Mapping):
+                continue
+            run = _history_run(
+                run_id=task.get("task_id"),
+                name=task.get("task_name"),
+                status=task.get("task_status"),
+                begin=task.get("begin_time"),
+                end=task.get("end_time"),
+                outcomes=_CC2_OUTCOMES,
+            )
+            if run is not None:
+                runs.append(run)
+        return runs
 
     async def upload(self, local_path: Path, remote_filename: str) -> dict[str, Any]:
         remote_name = await self._with_connection(
@@ -287,15 +568,24 @@ class ElegooCentauriClient:
         self._unsupported()
 
     async def start(self, remote_filename: str) -> dict[str, Any]:
-        async def start_print(connection: _CentauriConnection) -> Any:
+        async def start_print(connection: _CentauriConnection) -> None:
+            if self.model != "elegoo_centauri_carbon_2":
+                await connection.wait_for_mainboard()
             action = cast(AsyncAction, connection.start_print)
-            return await _call_supported_kwargs(
-                action,
-                remote_filename,
-                storage="local",
-                auto_leveling=True,
-                timelapse=False,
-            )
+            try:
+                reply = await _call_supported_kwargs(
+                    action,
+                    remote_filename,
+                    storage="local",
+                    auto_leveling=True,
+                    timelapse=False,
+                )
+            except Exception as exc:
+                if self.model == "elegoo_centauri_carbon_2" and _is_cc2_refusal(exc):
+                    raise
+                raise _StartOutcomeUnknown() from exc
+            if not _acknowledges_start(reply):
+                raise _StartOutcomeUnknown()
 
         await self._with_connection(True, start_print)
         return {"ok": True}
@@ -332,13 +622,13 @@ class ElegooCentauriClient:
         *,
         stop_event: asyncio.Event | None = None,
     ) -> None:
-        connection = await self._connector(False)
+        connection = await self._live_connector(False)
         try:
             updates = aiter(connection.watch())
             while stop_event is None or not stop_event.is_set():
                 try:
                     async with asyncio.timeout(_STATUS_UPDATE_TIMEOUT):
-                        status = await anext(updates)
+                        status = await _validated_status(anext(updates))
                 except StopAsyncIteration:
                     return
                 except TimeoutError as exc:
@@ -346,7 +636,7 @@ class ElegooCentauriClient:
                     raise ElegooCentauriError(
                         "Centauri status stream timed out"
                     ) from exc
-                await on_status(self.normalize_status(status))
+                await on_status(self.normalize_status(status, connection=connection))
         except PrinterError as exc:
             raise ElegooCentauriError(str(exc)) from exc
         except (OSError, asyncio.TimeoutError) as exc:

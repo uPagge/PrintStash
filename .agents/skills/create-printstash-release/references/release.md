@@ -25,6 +25,9 @@ Keep release evidence and manual validation records private under `reports/`.
       `CHANGELOG[0]` entry to `frontend/src/lib/changelog.ts` (its own test,
       `changelog.test.ts`, checks this against `package.json` and fails CI on
       its own if skipped) — one commit: `chore(release): bump to X.Y.Z`.
+- [ ] Translate every new sentence of that entry in each catalogue of
+      `frontend/src/locales/`, keyed by the English text. From `frontend/`, run
+      `pnpm exec vitest run src/lib/__tests__/changelog.test.ts tests/repo/i18n-coverage.test.ts`.
 - [ ] Before publication, use the new version tag without a digest in the Umbrel
       and TrueNAS source packages. Their new image digest does not exist yet.
       Never reuse the previous version's digest with the new tag. After publication,
@@ -101,6 +104,11 @@ Keep release evidence and manual validation records private under `reports/`.
         of `truenas/apps` and open the PR; the ordered steps are in the TrueNAS
         section below.
       - Unraid: nothing to do; Community Applications re-reads the template.
+      - Official MCP Registry: `mcp-publisher validate`, then log in with the
+        `printstash.org` domain key and run `mcp-publisher publish
+        catalogues/mcp-registry/server.json`. If nobody holds the key, the
+        README section makes a new one; the maintainer pastes its record into
+        Cloudflare DNS before the login.
       - Link each store PR from the GitHub release notes, and record anything a
         store reviewer changed (for example a reassigned port) back in
         `catalogues/`.

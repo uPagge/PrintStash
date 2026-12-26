@@ -29,11 +29,6 @@ import {
   type RenderAppOptions,
 } from "@/test-support/render";
 
-/** One queued import, trimmed to the fields the badge counts. */
-function anInboxItem(state = "review") {
-  return { id: 1, state, source_kind: "url", display_title: "Benchy", results: [] };
-}
-
 function CurrentLocation() {
   const pathname = usePathname();
   const search = useSearchParams().toString();
@@ -45,8 +40,8 @@ function CurrentLocation() {
   );
 }
 
-function renderNav(options: RenderAppOptions & { pending?: unknown[] } = {}) {
-  const { pending = [], routes = {}, ...rest } = options;
+function renderNav(options: RenderAppOptions & { pending?: number } = {}) {
+  const { pending = 0, routes = {}, ...rest } = options;
   return renderApp(
     <>
       <SidebarNav />
@@ -54,7 +49,7 @@ function renderNav(options: RenderAppOptions & { pending?: unknown[] } = {}) {
       <CurrentLocation />
     </>,
     {
-      routes: { "GET /api/v1/inbox": json(pending), ...routes },
+      routes: { "GET /api/v1/inbox/count": json(pending), ...routes },
       ...rest,
     },
   );
@@ -191,13 +186,28 @@ describe("SidebarNav", () => {
     });
 
     it("returns the brand link to the remembered collection", () => {
-      localStorage.setItem("printstash.last.collection", "Calibration/Boats");
-      renderNav({ at: "/settings" });
+      localStorage.setItem("printstash.last.collection.1", "Calibration/Boats");
+      renderNav({ at: "/settings", auth: adminSession({ verified: true }) });
 
       expect(screen.getByRole("link", { name: "PrintStash" })).toHaveAttribute(
         "href",
         "/?c=Calibration%2FBoats",
       );
+    });
+
+    it("does not expose another account's saved collection or an unowned legacy hint", () => {
+      localStorage.setItem("printstash.last.collection.1", "Calibration/Boats");
+      localStorage.setItem("printstash.last.collection", "Old private folder");
+      renderNav({ at: "/settings", auth: memberSession({ verified: true }) });
+
+      expect(screen.getByRole("link", { name: "PrintStash" })).toHaveAttribute("href", "/");
+    });
+
+    it("does not expose a stored path for an unverified account", () => {
+      localStorage.setItem("printstash.last.collection.1", "Calibration/Boats");
+      renderNav({ at: "/settings", auth: adminSession({ verified: false }) });
+
+      expect(screen.getByRole("link", { name: "PrintStash" })).toHaveAttribute("href", "/");
     });
 
     it("returns focus to the account button after Escape", async () => {
@@ -228,17 +238,9 @@ describe("SidebarNav", () => {
 
   describe("the pending-imports badge", () => {
     it("counts what is waiting", async () => {
-      renderNav({ pending: [anInboxItem(), anInboxItem()] });
+      renderNav({ pending: 2 });
 
       expect(await screen.findByText("2")).toBeInTheDocument();
-    });
-
-    it("leaves out imports the user already dismissed", async () => {
-      // A dismissed import is done with; counting it keeps a badge on screen
-      // over work nobody is going to do.
-      renderNav({ pending: [anInboxItem(), anInboxItem("dismissed")] });
-
-      expect(await screen.findByText("1")).toBeInTheDocument();
     });
 
     it("shows no badge when nothing is waiting", async () => {
@@ -252,7 +254,7 @@ describe("SidebarNav", () => {
       // else's.
       const { requests } = renderNav({
         auth: adminSession({ user: null }),
-        pending: [anInboxItem()],
+        pending: 1,
       });
 
       await waitFor(() =>

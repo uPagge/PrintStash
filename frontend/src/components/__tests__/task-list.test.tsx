@@ -34,6 +34,7 @@ function renderTaskList(tasks: TaskItem[], user: AuthState["user"] = null) {
           user,
           loading: false,
           login: async () => {},
+          establishVerifiedSession: () => {},
           logout: async () => {},
           refresh: async () => {},
         }}
@@ -272,7 +273,7 @@ describe("TaskList", () => {
       }),
     ]);
 
-    expect(screen.getByText("Cargar Cube {count}")).toBeVisible();
+    expect(screen.getByText("Subir Cube {count}")).toBeVisible();
     expect(screen.getByText("En cola")).toBeVisible();
     expect(screen.getByText("Completado")).toBeVisible();
     expect(screen.getByRole("button", { name: "Borrar completadas" })).toBeVisible();
@@ -345,6 +346,34 @@ describe("TaskList", () => {
     expect(screen.getByText("Resume upload")).toBeVisible();
     expect(screen.getByRole("button", { name: "Cancel upload" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Review and retry" })).toBeNull();
+  });
+
+  it("shows that an upload waits for the connection", () => {
+    renderTaskList([
+      task({
+        status: "running",
+        progress: 38,
+        uploadWaiting: true,
+        detail: "Waiting",
+        detailMessage: uiMessage("uploads.waitingForConnection"),
+      }),
+    ]);
+
+    expect(screen.getByText("Waiting")).toBeVisible();
+    expect(
+      screen.getByText("Waiting for the connection. The upload continues by itself."),
+    ).toBeVisible();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "38");
+    expect(screen.queryByText("Running")).toBeNull();
+  });
+
+  it("offers no upload controls while the server imports the file", () => {
+    renderTaskList([
+      task({ status: "running", jobIds: ["job-1"], uploadSessionId: "finished-transfer" }),
+    ]);
+
+    expect(screen.queryByText("Resume upload")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel upload" })).toBeNull();
   });
 
   it("clears an empty resume selection", () => {

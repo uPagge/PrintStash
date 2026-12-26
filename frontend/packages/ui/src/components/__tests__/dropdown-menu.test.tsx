@@ -288,6 +288,29 @@ describe("DropdownMenu", () => {
       expect(onOpenChange).not.toHaveBeenCalled();
     });
 
+    it("stays open under a dialog it opened", () => {
+      // A confirmation portals to the document body, outside the panel's DOM.
+      // Closing the panel would unmount the confirmation before its action runs.
+      const onOpenChange = vi.fn<(open: boolean) => void>();
+      const closeDialog = vi.fn<() => void>();
+      openMenu(
+        <DropdownMenu open={true} onOpenChange={onOpenChange} role="dialog" trigger={TRIGGER}>
+          <Modal open onClose={closeDialog} title="Discard input?" closeLabel="Close">
+            <button type="button">Discard</button>
+          </Modal>
+        </DropdownMenu>,
+      );
+      const confirm = screen.getByRole("button", { name: "Discard" });
+
+      fireEvent.pointerDown(confirm);
+      fireEvent.keyDown(confirm, { key: "Escape" });
+
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(closeDialog).toHaveBeenCalledOnce();
+      fireEvent.pointerDown(document.body);
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+    });
+
     it("ignores outside pointers while it is closed", () => {
       const onOpenChange = vi.fn<(open: boolean) => void>();
       render(
@@ -449,6 +472,23 @@ describe("DropdownMenu", () => {
         fireEvent.keyDown(trigger, { key: "ArrowRight" });
 
         expect(first).toHaveFocus();
+      });
+
+      it("leaves Escape on a closed submenu trigger to its parent", () => {
+        const parent = vi.fn<(key: string) => void>();
+        openMenu(
+          <div onKeyDown={(event) => parent(event.key)}>
+            <Submenu direction="ltr" />
+          </div>,
+        );
+        const trigger = screen.getByRole("button", { name: "More choices" });
+        trigger.focus();
+
+        const notCancelled = fireEvent.keyDown(trigger, { key: "Escape" });
+
+        expect(notCancelled).toBe(true);
+        expect(parent).toHaveBeenCalledWith("Escape");
+        expect(screen.queryByRole("menu")).toBeNull();
       });
 
       it("leaves vertical navigation on an open submenu trigger to its parent", () => {
@@ -688,6 +728,28 @@ describe("DropdownMenu", () => {
       expect(notCancelled).toBe(true);
     });
 
+    it("lets keys on an open dialog's trigger reach its ancestors", () => {
+      const parent = vi.fn<(key: string) => void>();
+      openMenu(
+        <div onKeyDown={(event) => parent(event.key)}>
+          <DropdownMenu
+            open={true}
+            onOpenChange={vi.fn<(open: boolean) => void>()}
+            role="dialog"
+            trigger={TRIGGER}
+          >
+            <input aria-label="Filter" />
+          </DropdownMenu>
+        </div>,
+      );
+
+      fireEvent.keyDown(screen.getByRole("button", { name: "Actions" }), { key: "ArrowDown" });
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "Filter" }), { key: "ArrowDown" });
+
+      // The panel keeps its own keys; the trigger sits in the page and does not.
+      expect(parent.mock.calls).toEqual([["ArrowDown"]]);
+    });
+
     it("leaves arrow keys alone when the menu has no items", () => {
       openMenu(
         <DropdownMenu open={true} onOpenChange={vi.fn<(open: boolean) => void>()} trigger={TRIGGER}>
@@ -832,7 +894,7 @@ describe("DropdownMenu", () => {
 });
 
 describe("DropdownMenu portals", () => {
-  function Picker() {
+  function Picker({ roving = false }: { roving?: boolean }) {
     const [open, setOpen] = useState(true);
     const [chosen, setChosen] = useState(false);
     return (
@@ -849,7 +911,7 @@ describe("DropdownMenu portals", () => {
           }
         >
           <input aria-label="Find choice" />
-          <button onClick={() => setChosen(true)}>
+          <button tabIndex={roving ? -1 : undefined} onClick={() => setChosen(true)}>
             {chosen ? "Selected choice" : "Select choice"}
           </button>
         </DropdownMenu>
@@ -932,11 +994,36 @@ describe("DropdownMenu portals", () => {
     );
   });
 
+  it("moves between portaled fields with Tab while the picker stays open", async () => {
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    render(<Picker />);
+    screen.getByRole("textbox", { name: "Find choice" }).focus();
+
+    await user.tab();
+
+    expect(screen.getByRole("button", { name: "Select choice" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Choose" })).toHaveAttribute("aria-expanded", "true");
+  });
+
   it("continues to the following control with Tab from the last portaled field", async () => {
     vi.useRealTimers();
     const user = userEvent.setup();
     render(<Picker />);
     screen.getByRole("button", { name: "Select choice" }).focus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Following control" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Choose" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
+  it("tabs past roving choices after the last portaled input", async () => {
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    render(<Picker roving />);
+    screen.getByRole("textbox", { name: "Find choice" }).focus();
     await user.tab();
     expect(screen.getByRole("button", { name: "Following control" })).toHaveFocus();
     expect(screen.getByRole("button", { name: "Choose" })).toHaveAttribute(
@@ -1105,6 +1192,39 @@ describe("DropdownMenu portals", () => {
     const notCancelled = fireEvent.keyDown(last, { key: "Tab" });
 
     expect(notCancelled).toBe(true);
+    expect(screen.getByRole("button", { name: "Last trigger" })).toHaveFocus();
+  });
+
+  it("skips an open nested picker's fields after the last page control", () => {
+    openMenu(
+      <DropdownMenu
+        portal
+        open
+        onOpenChange={() => {}}
+        role="dialog"
+        trigger={<button data-menu-trigger>Last trigger</button>}
+      >
+        <DropdownMenu
+          portal
+          open
+          onOpenChange={() => {}}
+          role="dialog"
+          trigger={<button data-menu-trigger>Nested trigger</button>}
+        >
+          <input aria-label="Nested field" />
+        </DropdownMenu>
+        <input aria-label="Last field" />
+      </DropdownMenu>,
+    );
+    const last = screen.getByRole("textbox", { name: "Last field" });
+    last.focus();
+
+    const notCancelled = fireEvent.keyDown(last, { key: "Tab" });
+
+    // The nested panel is portaled after the page; it closes with its parent
+    // and must not catch focus on the way out.
+    expect(notCancelled).toBe(true);
+    expect(screen.getByRole("textbox", { name: "Nested field" })).not.toHaveFocus();
     expect(screen.getByRole("button", { name: "Last trigger" })).toHaveFocus();
   });
 
@@ -1277,6 +1397,40 @@ describe("DropdownMenu viewport placement", () => {
     });
   });
 
+  it("keeps a tall menu scrollable when its owner rerenders", () => {
+    panelGeometry(800, 400);
+    const menu = () => (
+      <DropdownMenu portal open onOpenChange={() => {}} trigger={TRIGGER}>
+        <MenuItems />
+      </DropdownMenu>
+    );
+    const { rerender } = openMenu(menu());
+    rerender(menu());
+    const panel = screen.getByRole("menu");
+    expect(panel).toHaveStyle({ maxHeight: "384px", overflowY: "auto" });
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(100, 450, 120, 40),
+    );
+    fireEvent(window, new Event("resize"));
+    expect(panel).toHaveStyle({ maxHeight: "434px", overflowY: "auto" });
+  });
+
+  it.each([-150, 610])("contains a submenu after its trigger scrolls to y=%i", (top) => {
+    panelGeometry(190, top);
+    vi.stubGlobal("innerWidth", 380);
+    openMenu(
+      <DropdownMenu portal open submenu onOpenChange={() => {}} trigger={TRIGGER}>
+        <MenuItems />
+      </DropdownMenu>,
+    );
+    const panel = screen.getByRole("menu");
+    const y = parseFloat(panel.style.top);
+    expect(y).toBeGreaterThanOrEqual(8);
+    expect(y + panel.offsetHeight).toBeLessThanOrEqual(window.innerHeight - 8);
+    expect(parseFloat(panel.style.maxHeight)).toBeLessThanOrEqual(window.innerHeight - 16);
+  });
+
   it("repositions after the anchor resizes", () => {
     const deliveries: Array<() => void> = [];
     class Observer implements ResizeObserver {
@@ -1311,6 +1465,42 @@ describe("DropdownMenu viewport placement", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
+  it("repositions after an external anchor resizes", () => {
+    const observed: Element[] = [];
+    let deliver = () => {};
+    class Observer implements ResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        deliver = () => callback([], this);
+      }
+      observe(target: Element) {
+        observed.push(target);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", Observer);
+    panelGeometry(180, 400);
+    const anchor = document.createElement("button");
+    document.body.append(anchor);
+    openMenu(
+      <DropdownMenu portal open anchorElement={anchor} onOpenChange={() => {}} trigger={TRIGGER}>
+        <MenuItems />
+      </DropdownMenu>,
+    );
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(100, 40, 120, 40),
+    );
+
+    act(() => {
+      deliver();
+      vi.advanceTimersToNextFrame();
+    });
+
+    expect(observed).toContain(anchor);
+    expect(screen.getByRole("menu")).toHaveStyle({ top: "88px" });
+    anchor.remove();
+  });
+
   it.each(["pointerUp", "pointerCancel"] as const)(
     "keeps the pressed target in place until %s",
     (release) => {
@@ -1341,6 +1531,29 @@ describe("DropdownMenu viewport placement", () => {
     },
   );
 
+  it("keeps following the anchor while a secondary button is pressed", () => {
+    panelGeometry(180, 400);
+    openMenu(
+      <DropdownMenu portal open onOpenChange={() => {}} trigger={TRIGGER}>
+        <MenuItems />
+      </DropdownMenu>,
+    );
+    const menu = screen.getByRole("menu");
+    // Only a primary press can become a click on the item under it.
+    fireEvent.pointerDown(screen.getByRole("menuitem", { name: "Rename" }), {
+      button: 2,
+      pointerId: 7,
+    });
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(100, 40, 120, 40),
+    );
+    fireEvent(window, new Event("resize"));
+    act(() => vi.advanceTimersToNextFrame());
+
+    expect(menu).toHaveStyle({ top: "88px" });
+  });
+
   it("follows the visual viewport while it scrolls", () => {
     class Viewport extends EventTarget {
       width = 300;
@@ -1362,5 +1575,82 @@ describe("DropdownMenu viewport placement", () => {
     viewport.offsetTop = 120;
     act(() => viewport.dispatchEvent(new Event("scroll")));
     expect(screen.getByRole("menu")).toHaveStyle({ left: "148px", top: "128px" });
+  });
+
+  it("keeps the focused item visible when the menu loses height", () => {
+    panelGeometry(180, 40);
+    const reveal = vi.fn<typeof HTMLElement.prototype.scrollIntoView>();
+    openMenu(
+      <DropdownMenu portal open onOpenChange={() => {}} trigger={TRIGGER}>
+        <MenuItems />
+      </DropdownMenu>,
+    );
+    const item = screen.getByRole("menuitem", { name: "Delete" });
+    item.scrollIntoView = reveal;
+    act(() => item.focus());
+
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValueOnce(180)
+      .mockReturnValue(90);
+    fireEvent(window, new Event("resize"));
+
+    expect(reveal).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+  });
+
+  describe("as a bottom sheet", () => {
+    function Sheet({ onOpenChange = () => {} }: { onOpenChange?: (open: boolean) => void }) {
+      return (
+        <DropdownMenu portal="bottom-sheet" open onOpenChange={onOpenChange} trigger={TRIGGER}>
+          <MenuItems />
+        </DropdownMenu>
+      );
+    }
+    const frame = () => screen.getByRole("menu").parentElement!;
+
+    it("ends above the bar that holds its trigger", () => {
+      panelGeometry(180, 440);
+      openMenu(<Sheet />);
+
+      expect(frame()).toHaveStyle({ top: "0px", height: "440px" });
+    });
+
+    it("stays inside the visual viewport above an open keyboard", () => {
+      const viewport = Object.assign(new EventTarget(), {
+        width: 500,
+        height: 220,
+        offsetLeft: 0,
+        offsetTop: 30,
+      });
+      vi.stubGlobal("visualViewport", viewport);
+      panelGeometry(180, 440);
+      openMenu(<Sheet />);
+
+      expect(frame()).toHaveStyle({ top: "30px", height: "220px" });
+    });
+
+    it("keeps the focused item visible when rotation shortens the sheet", () => {
+      panelGeometry(400, 440);
+      const reveal = vi.fn<typeof HTMLElement.prototype.scrollIntoView>();
+      openMenu(<Sheet />);
+      const item = screen.getByRole("menuitem", { name: "Delete" });
+      item.scrollIntoView = reveal;
+      act(() => item.focus());
+
+      panelGeometry(160, 200);
+      fireEvent(window, new Event("resize"));
+
+      expect(frame()).toHaveStyle({ height: "200px" });
+      expect(reveal).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+    });
+
+    it("dismisses from the scrim with focus back on its trigger", () => {
+      const onOpenChange = vi.fn<(open: boolean) => void>();
+      openMenu(<Sheet onOpenChange={onOpenChange} />);
+
+      fireEvent.click(frame().querySelector("[aria-hidden]")!);
+
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      expect(screen.getByRole("button", { name: "Actions" })).toHaveFocus();
+    });
   });
 });

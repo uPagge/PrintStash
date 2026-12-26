@@ -2,6 +2,7 @@
  * UI consistency guards from the 2026-11 UI/UX audit. Each rule is a
  * DESIGN.md rule that drifted; reading the source keeps it from drifting again.
  */
+// @vitest-environment node
 
 import fs from "node:fs";
 import path from "node:path";
@@ -9,11 +10,11 @@ import { describe, expect, it } from "vitest";
 
 const root = path.resolve(__dirname, "../../src");
 
-function sourceFiles(dir: string): string[] {
+function sourceFiles(dir: string, extension = ".tsx"): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) return entry.name === "__tests__" ? [] : sourceFiles(full);
-    return entry.name.endsWith(".tsx") ? [full] : [];
+    if (entry.isDirectory()) return entry.name === "__tests__" ? [] : sourceFiles(full, extension);
+    return entry.name.endsWith(extension) ? [full] : [];
   });
 }
 
@@ -24,6 +25,30 @@ function offenders(pattern: RegExp): string[] {
       pattern.test(line) ? [`${path.relative(root, file)}:${i + 1}`] : [],
     );
   });
+}
+
+/**
+ * Motion that DESIGN.md forbids in a stylesheet. Times come from a
+ * `--duration-*` token of at most 300ms, and no animation repeats forever.
+ * Every declaration is read, not only `animation` and `transition`, so a
+ * shorthand, a longhand or a custom property cannot carry a raw time.
+ */
+function motionProblems(css: string): string[] {
+  const source = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(["'])(?:\\.|(?!\1).)*\1/g, '""');
+  return [...source.matchAll(/(?<![\w-])([\w-]+)\s*:\s*([^;{}]+)(?=[;}])/g)].flatMap(
+    ([, property, value]) => {
+      const times = [
+        ...value.matchAll(/(?<![\w.-])-?(\d*\.?\d+(?:e[+-]?\d+)?)(m?s)(?![\w-])/gi),
+      ].map(([, amount, unit]) => Number(amount) * (unit.toLowerCase() === "s" ? 1000 : 1));
+      const allowed = property.startsWith("--duration-") ? 300 : 0;
+      const endless =
+        /^(?:-webkit-)?animation(?:-iteration-count)?$/i.test(property) &&
+        /(?<![\w-])infinite(?![\w-])/i.test(value);
+      return endless || times.some((time) => time > allowed)
+        ? [`${property}: ${value.trim().replace(/\s+/g, " ")}`]
+        : [];
+    },
+  );
 }
 
 describe("design consistency", () => {
@@ -101,13 +126,7 @@ describe("design consistency", () => {
       ".collection-header-tag-input",
     ]);
     const square: string[] = [];
-    const walk = (dir: string): string[] =>
-      fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) return entry.name === "__tests__" ? [] : walk(full);
-        return entry.name.endsWith(".css") ? [full] : [];
-      });
-    for (const file of walk(root)) {
+    for (const file of sourceFiles(root, ".css")) {
       const css = fs.readFileSync(file, "utf8");
       for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
         const selector = rule[1].trim().replace(/\s+/g, " ");
@@ -123,14 +142,118 @@ describe("design consistency", () => {
     expect(square).toEqual([]);
   });
 
+  describe("stylesheet motion", () => {
+    it("uses duration tokens without endless loops in every stylesheet", () => {
+      const problems = [root, path.resolve(root, "../packages/ui/src")]
+        .flatMap((dir) => sourceFiles(dir, ".css"))
+        .flatMap((file) =>
+          motionProblems(fs.readFileSync(file, "utf8")).map(
+            (problem) => `${path.relative(root, file)}: ${problem}`,
+          ),
+        );
+      expect(problems).toEqual([]);
+    });
+
+    it.each([
+      "animation: flow 900ms linear",
+      "animation: flow 0.9s linear",
+      "animation: flow .9s linear",
+      "animation: 9E2MS flow",
+      "animation: fade var(--duration-fast), flow 0.9s",
+      "animation-duration: 900ms",
+      "animation-delay: -0.9s",
+      "-webkit-animation: flow 0.9s",
+      "transition: opacity 0.9s var(--ease-out)",
+      "transition:\n opacity var(--duration-fast),\n transform 900ms",
+      "transition-duration: var(--duration-fast), 900ms",
+      "animation-duration: var(--duration-missing, 900ms)",
+      "--flow-time: 900ms",
+      "--duration-flow: 900ms",
+      "animation: flow var(--duration-slow) linear infinite",
+      "animation-iteration-count: infinite",
+    ])("rejects %j", (declaration) => {
+      expect(motionProblems(`.route { color: red; ${declaration}; }`)).toHaveLength(1);
+      expect(motionProblems(`@media print { .route:hover { ${declaration} } }`)).toHaveLength(1);
+    });
+
+    it.each([
+      "stroke-dasharray: 9 7",
+      "animation: none",
+      "animation-delay: 0ms",
+      "transition-duration: 0s",
+      "animation: fade-in var(--duration-press) var(--ease-out) backwards",
+      "transition: opacity var(--duration-fast) var(--ease-out)",
+      "--duration-slow: 300ms",
+      "/* once 900ms infinite */ opacity: 1",
+      'content: "900ms"',
+      "animation-name: infinite-900ms",
+    ])("accepts %j", (declaration) => {
+      expect(motionProblems(`.route { ${declaration}; }`)).toEqual([]);
+    });
+  });
+
   it("keeps one baseline focus indicator for elements without their own ring", () => {
     const globals = fs.readFileSync(path.resolve(root, "globals.css"), "utf8");
     expect(globals).toMatch(/:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--ring\)/);
   });
 
-  it("lightens primary-coloured text on dark surfaces", () => {
-    const globals = fs.readFileSync(path.resolve(root, "globals.css"), "utf8");
-    expect(globals).toMatch(/\.dark \.text-primary\s*\{[^}]*color:\s*#7896bc/);
+  describe("Tierra palette", () => {
+    const uiRoot = path.resolve(root, "../packages/ui/src");
+    const styleFiles = (dir: string): string[] =>
+      fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory())
+          return ["__tests__", "test-support"].includes(entry.name) ? [] : styleFiles(full);
+        return /\.(tsx?|css)$/.test(entry.name) ? [full] : [];
+      });
+    const files = [...styleFiles(root), ...styleFiles(uiRoot)];
+    const relative = (file: string) => path.relative(path.resolve(root, ".."), file);
+    const hits = (pattern: RegExp, skip: (file: string) => boolean) =>
+      files.flatMap((file) =>
+        skip(file)
+          ? []
+          : fs
+              .readFileSync(file, "utf8")
+              .split("\n")
+              .flatMap((line, i) => (pattern.test(line) ? [`${relative(file)}:${i + 1}`] : [])),
+      );
+
+    // Colours that are data, not interface: each names its reason.
+    const dataColours = new Set([
+      // Named physical filament colours and the colour picker's default.
+      "src/features/printers/spool-display.ts",
+      // Slicer feature identity in the toolpath preview, one per feature type.
+      "src/lib/gcode-features.ts",
+      // Generated from printstash-core; the backend renders thumbnails with it.
+      "src/lib/thumbnail-profile.generated.ts",
+      // Compares a computed background against the transparent keyword.
+      "src/lib/thumbnail-camera.ts",
+    ]);
+
+    it("paints with palette roles, not colour literals", () => {
+      const literal =
+        /["'`]#[0-9a-f]{3,8}["'`]|^\s*[\w-]+\s*:[^;]*#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|oklch)\(|\b(?:bg|text|border|fill|stroke)-(?:white|black)\b/i;
+      expect(
+        hits(literal, (file) => file.endsWith("globals.css") || dataColours.has(relative(file))),
+      ).toEqual([]);
+    });
+
+    it("fades a chart colour by opacity, since its token takes no alpha step", () => {
+      expect(hits(/-chart-(?:\d|neutral)[\w-]*\/\d/, () => false)).toEqual([]);
+    });
+
+    it("reads Tierra primitives only in the stylesheet that defines the roles", () => {
+      expect(hits(/--tierra-/, (file) => file.endsWith("globals.css"))).toEqual([]);
+    });
+
+    it("writes colour literals in globals.css only as Tierra primitives", () => {
+      const globals = fs.readFileSync(path.resolve(root, "globals.css"), "utf8");
+      const strays = globals
+        .split("\n")
+        .filter((line) => /#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|oklch)\(/i.test(line))
+        .filter((line) => !/^\s*--tierra-[\w-]+:\s*#[0-9a-f]{6};$/i.test(line));
+      expect(strays).toEqual([]);
+    });
   });
 
   describe("token contrast", () => {
@@ -140,15 +263,22 @@ describe("design consistency", () => {
       "";
     const light = block(/:root,\s*\[data-preview-theme="light"\]\s*\{[^}]*\}/g);
     const dark = block(/\.dark,\s*\[data-preview-theme="dark"\]\s*\{[^}]*\}/g);
+    const primitives = /:root\s*\{[^}]*--tierra-[^}]*\}/.exec(globals)?.[0] ?? "";
+    const aliases = /:root,\s*\[data-preview-theme\]\s*\{[^}]*\}/.exec(globals)?.[0] ?? "";
     const token = (css: string, name: string) =>
-      css.match(new RegExp(`${name}:\\s*([^;]+);`))?.[1].trim() ?? "";
-    const rgb = (value: string, under?: number[]): number[] => {
-      const hex = value.match(/^#([0-9a-f]{6})$/i);
-      if (hex) return [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16));
-      const rgba = value.match(/rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)\)/);
-      if (!rgba || !under) throw new Error(`unreadable colour: ${value}`);
-      const alpha = Number(rgba[4]);
-      return [1, 2, 3].map((i) => Math.round(Number(rgba[i]) * alpha + under[i - 1] * (1 - alpha)));
+      css.match(new RegExp(`(?<![\\w-])${name}:\\s*([^;]+);`))?.[1].trim() ?? "";
+    // A role names a Tierra primitive or another role: follow it to the hex.
+    // A theme block declares what differs; the rest is shared with light.
+    const resolve = (css: string, name: string): string => {
+      const value =
+        token(css, name) || token(aliases, name) || token(light, name) || token(primitives, name);
+      const role = /^var\((--[\w-]+)\)$/.exec(value);
+      return role ? resolve(css, role[1]) : value;
+    };
+    const rgb = (css: string, name: string): number[] => {
+      const hex = resolve(css, name).match(/^#([0-9a-f]{6})$/i);
+      if (!hex) throw new Error(`unreadable colour: ${name}`);
+      return [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16));
     };
     const luminance = (c: number[]) => {
       const [r, g, b] = c.map((v) => {
@@ -167,10 +297,27 @@ describe("design consistency", () => {
       ["dark", dark],
     ] as const) {
       it(`keeps secondary text readable on the selected fill in the ${name} theme`, () => {
-        const under = rgb(token(css, "--card"));
-        const text = rgb(token(css, "--muted-foreground"));
-        expect(ratio(text, rgb(token(css, "--accent"), under))).toBeGreaterThanOrEqual(4.5);
-        expect(ratio(text, rgb(token(css, "--background"), under))).toBeGreaterThanOrEqual(4.5);
+        const text = rgb(css, "--muted-foreground");
+        expect(ratio(text, rgb(css, "--accent"))).toBeGreaterThanOrEqual(4.5);
+        expect(ratio(text, rgb(css, "--background"))).toBeGreaterThanOrEqual(4.5);
+      });
+
+      it(`keeps primary-coloured text readable in the ${name} theme`, () => {
+        expect(ratio(rgb(css, "--primary"), rgb(css, "--background"))).toBeGreaterThanOrEqual(4.5);
+        expect(ratio(rgb(css, "--primary"), rgb(css, "--card"))).toBeGreaterThanOrEqual(4.5);
+      });
+
+      it(`keeps the label of a destructive confirmation high-contrast in the ${name} theme`, () => {
+        const label = rgb(css, "--destructive-action-foreground");
+        expect(ratio(label, rgb(css, "--destructive-action"))).toBeGreaterThanOrEqual(7);
+        expect(ratio(label, rgb(css, "--destructive-action-hover"))).toBeGreaterThanOrEqual(7);
+      });
+
+      it(`keeps the switch thumb visible on either track in the ${name} theme`, () => {
+        // The thumb is bg-background; the track is bg-primary on, bg-input off.
+        const thumb = rgb(css, "--background");
+        expect(ratio(thumb, rgb(css, "--primary"))).toBeGreaterThanOrEqual(3);
+        expect(ratio(thumb, rgb(css, "--input"))).toBeGreaterThanOrEqual(3);
       });
     }
   });

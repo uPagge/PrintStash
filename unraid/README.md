@@ -1,14 +1,15 @@
 # PrintStash on Unraid
 
-PrintStash is an [open-source, self-hosted 3D print library and G-code vault](https://www.printstash.org)
-for keeping models, sliced revisions, printer copies, and real print outcomes in
-one searchable place on your Unraid server. It is a private alternative to
+PrintStash is a [source-available, self-hosted 3D printing workspace](https://www.printstash.org),
+from model library to printer. It keeps models, sliced revisions, printer copies,
+and real print outcomes in one searchable place on your Unraid server. It is a private alternative to
 scattered download folders and cloud-only model lockers: your files remain on
 your own storage, with no subscription or required external account.
 
 ## What PrintStash manages
 
-- **Complete 3D print library:** STL, 3MF, OBJ, STEP/STP, G-code, and BGCODE,
+- **Complete 3D print library:** STL, 3MF, OBJ, STEP/STP, GLB/glTF, PLY,
+  Rhino 3DM, FBX, DXF (stored without a preview), G-code, and BGCODE,
   with collections, tags, search, thumbnails, content-hash duplicate detection,
   and in-browser mesh and G-code toolpath previews.
 - **G-code revisions and outcomes:** attach multiple slices to one source model,
@@ -24,8 +25,8 @@ your own storage, with no subscription or required external account.
 - **Private multi-user access:** accounts, per-collection view/edit/admin roles,
   API keys, audit logs, expiring read-only share links, and a recoverable trash
   workflow.
-- **Printer-aware workflows:** stable Moonraker/Klipper support plus beta
-  OctoPrint, PrusaLink, Bambu LAN, and supported Elegoo integrations. Available
+- **Printer-aware workflows:** works with Moonraker/Klipper, OctoPrint,
+  PrusaLink, Bambu LAN, and supported Elegoo printers. Available
   actions depend on each provider and can include live status, printer-file
   inventory, upload, start, controls, and job history.
 - **Operations and cost:** measured Moonraker print duration and filament use,
@@ -45,7 +46,9 @@ the published `ghcr.io/xiao-villamor/printstash:latest` image runs the web UI
 and API together. No custom Docker network, second container, API port, JWT
 secret, or command override is needed.
 
-1. Install **PrintStash** using the `printstash.xml` template. The old
+1. Install **PrintStash** from its
+   [Community Applications listing](https://ca.unraid.net/apps/printstash-0ag9u7y08svglm),
+   which uses the `printstash.xml` template. The old
    **PrintStash-API** and **PrintStash-Frontend** templates are deprecated; do
    not select them for a new installation. Confirm the image is
    `ghcr.io/xiao-villamor/printstash:latest` before installing.

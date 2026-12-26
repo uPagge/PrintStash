@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 import tomllib
 from pathlib import Path
 
@@ -25,9 +26,9 @@ PROJECT_PATHS = (
 MESH_VERSIONS = {
     "numpy": "2.5.5",
     "scipy": "1.18.1",
-    "trimesh": "5.2.2",
+    "trimesh": "5.2.5",
     "pillow": "13.0.0",
-    "lxml": "6.1.3",
+    "lxml": "6.2.1",
 }
 
 
@@ -67,6 +68,17 @@ class TestPythonRuntime:
         assert mise["tools"]["python"] == CURRENT_PYTHON
         assert (REPO_ROOT / ".python-version").read_text().strip() == CURRENT_PYTHON
 
+    def test_pins_the_backend_project_runtime(self) -> None:
+        """uv stops looking for a pin at the project root, which is `backend/`.
+
+        Without this one it takes the newest installed interpreter, and the full
+        dependency set has no wheels for a newer one.
+        """
+        pin = REPO_ROOT / "backend/.python-version"
+
+        assert pin.is_file(), "Copy the root .python-version into backend/."
+        assert pin.read_text().strip() == CURRENT_PYTHON
+
     def test_targets_current_python_in_static_tools(self) -> None:
         backend = _toml(PROJECT_PATHS[0])
         core = _toml(PROJECT_PATHS[1])
@@ -104,46 +116,30 @@ class TestPythonRuntime:
             CURRENT_PYTHON
         ]
         assert f"uv venv --python {CURRENT_PYTHON}" in normal_source
-        backend_steps = deep["jobs"]["backend"]["steps"]
-        suites = [
-            (index, step)
-            for index, step in enumerate(backend_steps)
-            if step.get("name") == "Test backend"
-        ]
-        cleanups = [
-            (index, step)
-            for index, step in enumerate(backend_steps)
-            if step.get("name") == "Remove PID namespace qualification"
-        ]
-        assert len(suites) == len(cleanups) == 1
-        suite_index, suite = suites[0]
-        cleanup_index, cleanup = cleanups[0]
-        assert suite["run"] == (
-            "./scripts/test.sh ${{ matrix.lane }} ${{ matrix.paths }} -q "
-            "--cov --cov-report="
-        )
-        assert cleanup_index > suite_index
-        assert cleanup["if"] == "always()"
-        assert cleanup["run"] == "bash ../scripts/prepare-ci-pid-namespace.sh cleanup"
 
     def test_keeps_normal_check_topology(self) -> None:
         jobs = _workflow(REPO_ROOT / ".github/workflows/ci.yml")["jobs"]
 
         assert set(jobs) == {
+            "select",
             "backend",
             "printer-core",
             "native-kernels",
             "frontend",
             "frontend-tests",
             "browser-smoke",
+            "browser-viewer",
+            "browser-harness",
+            "installations",
             "browser-extension",
             "gate",
         }
-        backend_partitions = jobs["backend"]["strategy"]["matrix"]["include"]
+        selection = runpy.run_path(str(REPO_ROOT / "scripts/ci_selection.py"))
+        backend_partitions = selection["BACKEND_SUITES"]
         frontend_shards = jobs["frontend-tests"]["strategy"]["matrix"]["shard"]
-        assert len(backend_partitions) == 15
+        assert len(backend_partitions) == 13
         assert frontend_shards == [1, 2]
-        assert len(jobs) - 2 + len(backend_partitions) + len(frontend_shards) == 23
+        assert len(jobs) - 2 + len(backend_partitions) + len(frontend_shards) == 25
 
     @pytest.mark.parametrize(
         "dockerfile",
@@ -155,10 +151,14 @@ class TestPythonRuntime:
         python_images = re.findall(r"^FROM (python:[^\s]+)", source, flags=re.MULTILINE)
 
         assert python_images
-        assert set(python_images) == {f"python:{CURRENT_PYTHON}-slim-trixie"}
-        assert (REPO_ROOT / "backend/unified/Dockerfile").read_text().splitlines()[
-            1
-        ] == ("FROM api-image")
+        assert {image.partition("@")[0] for image in python_images} == {
+            f"python:{CURRENT_PYTHON}-slim-trixie"
+        }
+        # The all-in-one image runs on the API image's Python, never its own.
+        unified = (REPO_ROOT / "backend/unified/Dockerfile").read_text()
+        assert re.findall(r"^FROM (\S+)", unified, flags=re.MULTILINE)[-1] == (
+            "api-image"
+        )
 
     @pytest.mark.parametrize("package_name", MESH_VERSIONS, ids=MESH_VERSIONS)
     def test_pins_current_mesh_dependencies(self, package_name: str) -> None:

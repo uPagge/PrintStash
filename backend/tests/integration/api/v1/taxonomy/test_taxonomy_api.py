@@ -17,13 +17,19 @@ from sqlmodel import Session, select
 from app.api.command_actor import CommandActor
 from app.api.v1 import taxonomy as taxonomy_router
 from app.core.config import _overlay
-from app.db.models import CollectionRole, ExternalLibraryTombstone, MultipartModel
+from app.db.models import (
+    Collection,
+    CollectionRole,
+    ExternalLibraryTombstone,
+    MultipartModel,
+)
 from app.modules.library import taxonomy
 from app.modules.storage.storage_backend.runtime import get_backend
 from tests._statements import StatementLog
 from tests.factories import (
     bearer,
     build_collection,
+    build_document,
     build_external_library,
     build_file,
     build_model,
@@ -136,6 +142,36 @@ class TestListCollections:
 
         roles = {c["path"]: c["effective_role"] for c in resp.json()}
         assert roles == {"functional": "edit", "functional/brackets": "edit"}, resp.text
+
+    def test_counts_each_visible_collection_by_identity(
+        self,
+        client: TestClient,
+        make_collection: MakeCollection,
+        make_model: MakeModel,
+        make_user: MakeUser,
+        grant_role: GrantRole,
+        headers_for: HeadersFor,
+    ) -> None:
+        viewer = make_user("leaf-viewer")
+        parent = make_collection("Visible")
+        leaf = make_collection("Parts", parent=parent)
+        private = make_collection("Parts", parent=make_collection("Private"))
+        grant_role(viewer, parent, CollectionRole.VIEW)
+        make_model("Root part", collection=parent)
+        make_model("Leaf part", collection=leaf)
+        make_model("Discarded", collection=leaf, trashed=True)
+        make_model("Other part", collection=private)
+
+        response = client.get("/api/v1/collections", headers=headers_for(viewer))
+
+        assert response.status_code == 200
+        assert [
+            (row["id"], row["path"], row["parent_id"], row["model_count"])
+            for row in response.json()
+        ] == [
+            (parent.id, "visible", None, 2),
+            (leaf.id, "visible/parts", parent.id, 1),
+        ]
 
     def test_runs_the_same_statements_however_many_collections_it_lists(
         self,
@@ -342,99 +378,6 @@ class TestMoveCollection:
         assert resp.status_code == 200
         assert resp.json()["path"] == "same"
 
-    def test_move_to_root_allocates_a_slug_for_a_distinct_name(
-        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
-    ) -> None:
-        root = build_collection(db_session, "Дом", slug="model")
-        source = build_collection(db_session, "Workshop")
-        moved = build_collection(db_session, "Аксессуары", parent=source, slug="model")
-        descendant = build_collection(db_session, "Brackets", parent=moved)
-
-        resp = client.patch(
-            f"/api/v1/collections/{moved.id}",
-            json={"parent_id": None},
-            headers=auth_headers,
-        )
-
-        assert resp.status_code == 200, resp.text
-        assert (resp.json()["id"], resp.json()["name"], resp.json()["path"]) == (
-            moved.id,
-            "Аксессуары",
-            "model-2",
-        )
-        db_session.refresh(moved)
-        db_session.refresh(descendant)
-        db_session.refresh(root)
-        assert (moved.parent_id, descendant.path, root.path) == (
-            None,
-            "model-2/brackets",
-            "model",
-        )
-
-    def test_move_keeps_the_existing_slug_when_available(
-        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
-    ) -> None:
-        source = build_collection(db_session, "Workshop")
-        target = build_collection(db_session, "Storage")
-        moved = build_collection(
-            db_session, "Аксессуары", parent=source, slug="model-3"
-        )
-
-        resp = client.patch(
-            f"/api/v1/collections/{moved.id}",
-            json={"parent_id": target.id},
-            headers=auth_headers,
-        )
-
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["path"] == "storage/model-3"
-        retry = client.patch(
-            f"/api/v1/collections/{moved.id}",
-            json={"parent_id": target.id},
-            headers=auth_headers,
-        )
-        assert retry.status_code == 200, retry.text
-        assert retry.json()["path"] == "storage/model-3"
-
-    def test_move_refuses_an_existing_name_with_a_different_slug(
-        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
-    ) -> None:
-        target = build_collection(db_session, "Storage")
-        build_collection(db_session, "Аксессуары", parent=target, slug="model-2")
-        moved = build_collection(db_session, "Аксессуары", slug="model")
-
-        resp = client.patch(
-            f"/api/v1/collections/{moved.id}",
-            json={"parent_id": target.id},
-            headers=auth_headers,
-        )
-
-        assert (resp.status_code, resp.json().get("detail")) == (
-            409,
-            "collection_already_exists",
-        )
-        db_session.refresh(moved)
-        assert (moved.parent_id, moved.path) == (None, "model")
-
-    def test_move_leaves_a_trashed_collection_path_reserved(
-        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
-    ) -> None:
-        trashed = build_collection(db_session, "Old Parts", slug="model", trashed=True)
-        source = build_collection(db_session, "Workshop")
-        moved = build_collection(db_session, "Аксессуары", parent=source, slug="model")
-
-        resp = client.patch(
-            f"/api/v1/collections/{moved.id}",
-            json={"parent_id": None},
-            headers=auth_headers,
-        )
-
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["path"] == "model-2"
-        db_session.refresh(trashed)
-        assert trashed.path == "model"
-        assert trashed.deleted_at is not None
-
     def test_rename_keeping_same_parent_updates_path(
         self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
     ) -> None:
@@ -480,6 +423,431 @@ class TestMoveCollection:
         assert resp.json()["path"] == "new"
         db_session.refresh(child)
         assert child.path == "new/kid"
+
+
+class TestCollectionNamesThatShareASlug:
+    """Distinct names can share a slug: every Cyrillic or CJK name slugs to
+    ``model``. The name decides whether two collections clash; the path is
+    allocated (#785)."""
+
+    def test_move_to_root_allocates_a_free_path_for_a_distinct_name(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        home = build_collection(db_session, "Дом", slug="model")
+        workshop = build_collection(db_session, "Workshop")
+        mounts = build_collection(
+            db_session, "Крепления", parent=workshop, slug="model"
+        )
+        brackets = build_collection(db_session, "Brackets", parent=mounts)
+
+        resp = client.patch(
+            f"/api/v1/collections/{mounts.id}",
+            json={"parent_id": None},
+            headers=auth_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["id"], resp.json()["name"], resp.json()["path"]) == (
+            mounts.id,
+            "Крепления",
+            "model-2",
+        )
+        db_session.expire_all()
+        assert (mounts.parent_id, brackets.path, home.path) == (
+            None,
+            "model-2/brackets",
+            "model",
+        )
+
+    def test_move_keeps_a_suffixed_slug_that_is_free_at_the_destination(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        source = build_collection(db_session, "Workshop")
+        target = build_collection(db_session, "Storage")
+        moved = build_collection(db_session, "Крепления", parent=source, slug="model-3")
+
+        resp = client.patch(
+            f"/api/v1/collections/{moved.id}",
+            json={"parent_id": target.id},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["path"]) == (200, "storage/model-3")
+
+    @pytest.mark.parametrize("existing_name", ["Крепления", "КРЕПЛЕНИЯ"])
+    def test_move_refuses_a_destination_that_already_has_the_name(
+        self,
+        client: TestClient,
+        db_session: Session,
+        auth_headers: dict[str, str],
+        existing_name: str,
+    ) -> None:
+        build_collection(db_session, existing_name, slug="model-2")
+        workshop = build_collection(db_session, "Workshop")
+        moved = build_collection(db_session, "Крепления", parent=workshop, slug="model")
+
+        resp = client.patch(
+            f"/api/v1/collections/{moved.id}",
+            json={"parent_id": None},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["detail"]) == (
+            409,
+            "collection_already_exists",
+        )
+        db_session.expire_all()
+        assert (moved.parent_id, moved.path) == (workshop.id, "workshop/model")
+
+    def test_move_leaves_a_trashed_collection_path_reserved(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        trashed_home = build_collection(db_session, "Дом", slug="model", trashed=True)
+        workshop = build_collection(db_session, "Workshop")
+        moved = build_collection(db_session, "Крепления", parent=workshop, slug="model")
+
+        resp = client.patch(
+            f"/api/v1/collections/{moved.id}",
+            json={"parent_id": None},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["path"]) == (200, "model-2")
+        db_session.expire_all()
+        assert (trashed_home.name, trashed_home.path) == ("Дом", "model")
+        assert trashed_home.deleted_at is not None
+
+    def test_rename_allocates_a_free_path_for_a_distinct_name(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        build_collection(db_session, "Дом", slug="model")
+        renamed = build_collection(db_session, "Workshop")
+
+        resp = client.patch(
+            f"/api/v1/collections/{renamed.id}",
+            json={"name": "Мастерская"},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["name"], resp.json()["path"]) == (
+            200,
+            "Мастерская",
+            "model-2",
+        )
+
+    def test_rename_within_the_same_slug_keeps_the_path(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        renamed = build_collection(db_session, "Дом", slug="model")
+
+        resp = client.patch(
+            f"/api/v1/collections/{renamed.id}",
+            json={"name": "Мастерская"},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["path"]) == (200, "model")
+
+    def test_rename_refuses_a_sibling_name_that_differs_only_in_case(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        build_collection(db_session, "Taken")
+        other = build_collection(db_session, "Other")
+
+        resp = client.patch(
+            f"/api/v1/collections/{other.id}",
+            json={"name": "TAKEN"},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["detail"]) == (
+            409,
+            "collection_already_exists",
+        )
+
+    @pytest.mark.parametrize(
+        ("first", "second", "paths"),
+        [
+            ("Дом", "Крепления", ("model", "model-2")),
+            ("打印件", "工具", ("model", "model-2")),
+            ("日本", "ねじ", ("model", "model-2")),
+            ("ネジ", "ツール", ("model", "model-2")),
+            ("PLA", "PLA 支架", ("pla", "pla-2")),
+            ("部品 2", "工具 2", ("2", "2-2")),
+        ],
+        ids=["cyrillic", "chinese", "kanji-hiragana", "katakana", "mixed", "digits"],
+    )
+    def test_create_allocates_a_free_path_for_a_distinct_name(
+        self,
+        client: TestClient,
+        auth_headers: dict[str, str],
+        first: str,
+        second: str,
+        paths: tuple[str, str],
+    ) -> None:
+        created = [
+            client.post(
+                "/api/v1/collections", json={"name": name}, headers=auth_headers
+            )
+            for name in (first, second)
+        ]
+
+        assert [
+            (resp.status_code, resp.json()["name"], resp.json()["path"])
+            for resp in created
+        ] == [(201, first, paths[0]), (201, second, paths[1])]
+
+    def test_create_never_revives_a_trashed_collection_with_another_name(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        trashed_home = build_collection(db_session, "Дом", slug="model", trashed=True)
+
+        resp = client.post(
+            "/api/v1/collections", json={"name": "Крепления"}, headers=auth_headers
+        )
+
+        assert resp.status_code == 201, resp.text
+        assert (resp.json()["path"], resp.json()["id"] != trashed_home.id) == (
+            "model-2",
+            True,
+        )
+        db_session.expire_all()
+        assert (trashed_home.name, trashed_home.path) == ("Дом", "model")
+        assert trashed_home.deleted_at is not None
+
+    def test_create_refuses_a_sibling_name_that_differs_only_in_case(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = build_collection(db_session, "Workshop")
+        build_collection(db_session, "Дом", parent=parent, slug="model")
+
+        resp = client.post(
+            "/api/v1/collections",
+            json={"name": "ДОМ", "parent_id": parent.id},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["detail"]) == (
+            409,
+            "collection_already_exists",
+        )
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [("打印件", "工具"), ("My Parts", "My-Parts")],
+        ids=["chinese", "latin"],
+    )
+    def test_create_with_a_path_keeps_distinct_names_apart(
+        self,
+        client: TestClient,
+        auth_headers: dict[str, str],
+        first: str,
+        second: str,
+    ) -> None:
+        created = [
+            client.post(
+                "/api/v1/collections",
+                json={"name": f"Workshop/{name}"},
+                headers=auth_headers,
+            )
+            for name in (first, second)
+        ]
+
+        assert [resp.status_code for resp in created] == [201, 201]
+        assert [resp.json()["name"] for resp in created] == [first, second]
+        assert created[0].json()["id"] != created[1].json()["id"]
+
+    def test_create_with_a_path_reuses_a_segment_of_the_same_name(
+        self, client: TestClient, auth_headers: dict[str, str]
+    ) -> None:
+        first = client.post(
+            "/api/v1/collections",
+            json={"name": "Workshop/Brackets"},
+            headers=auth_headers,
+        )
+        again = client.post(
+            "/api/v1/collections",
+            json={"name": " workshop / BRACKETS "},
+            headers=auth_headers,
+        )
+
+        assert (again.status_code, again.json()["id"], again.json()["path"]) == (
+            201,
+            first.json()["id"],
+            "workshop/brackets",
+        )
+
+    def test_create_with_a_path_never_revives_a_trashed_collection_with_another_name(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        workshop = build_collection(db_session, "Workshop")
+        trashed_print = build_collection(
+            db_session, "打印件", parent=workshop, slug="model", trashed=True
+        )
+
+        resp = client.post(
+            "/api/v1/collections",
+            json={"name": "Workshop/工具"},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["name"], resp.json()["path"]) == (
+            201,
+            "工具",
+            "workshop/model-2",
+        )
+        db_session.expire_all()
+        assert (trashed_print.name, trashed_print.deleted_at is not None) == (
+            "打印件",
+            True,
+        )
+
+    def test_create_with_a_path_revives_a_trashed_segment_of_the_same_name(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        workshop = build_collection(db_session, "Workshop", trashed=True)
+
+        resp = client.post(
+            "/api/v1/collections",
+            json={"name": "Workshop/工具"},
+            headers=auth_headers,
+        )
+
+        assert resp.status_code == 201, resp.text
+        db_session.expire_all()
+        assert (workshop.deleted_at, resp.json()["parent_id"]) == (None, workshop.id)
+
+
+class TestCollectionMovesOntoTrashedCollections:
+    """A trashed collection keeps its name and path until it is restored or
+    purged. Renaming or moving onto either answers a specific 409 and leaves
+    every row as it was, never a 500 from the unique path index (#809)."""
+
+    @staticmethod
+    def _rows(db_session: Session) -> list[tuple[object, ...]]:
+        db_session.expire_all()
+        return [
+            (row.id, row.name, row.slug, row.path, row.parent_id, row.deleted_at)
+            for row in db_session.exec(select(Collection).order_by(Collection.id))
+        ]
+
+    @pytest.mark.parametrize("operation", ["rename", "move"])
+    def test_refuses_the_name_of_a_trashed_sibling(
+        self,
+        client: TestClient,
+        db_session: Session,
+        auth_headers: dict[str, str],
+        operation: str,
+    ) -> None:
+        parent = build_collection(db_session, "Parent")
+        build_collection(db_session, "Child", parent=parent, trashed=True)
+        if operation == "rename":
+            target = build_collection(db_session, "Other", parent=parent)
+            payload: dict[str, object] = {"name": "child"}
+        else:
+            target = build_collection(db_session, "Child")
+            payload = {"parent_id": parent.id}
+        before = self._rows(db_session)
+
+        resp = client.patch(
+            f"/api/v1/collections/{target.id}", json=payload, headers=auth_headers
+        )
+
+        assert (resp.status_code, resp.json()["detail"]) == (
+            409,
+            "collection_name_in_trash",
+        )
+        assert self._rows(db_session) == before
+
+    def test_refuses_to_create_a_collection_inside_a_trashed_one(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = build_collection(db_session, "Gone", trashed=True)
+
+        resp = client.post(
+            "/api/v1/collections",
+            json={"name": "Child", "parent_id": parent.id},
+            headers=auth_headers,
+        )
+
+        assert resp.status_code == 404, resp.text
+
+    def test_a_refused_child_leaves_the_trashed_parent_purgeable(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = build_collection(db_session, "Gone", trashed=True)
+        client.post(
+            "/api/v1/collections",
+            json={"name": "Child", "parent_id": parent.id},
+            headers=auth_headers,
+        )
+
+        purged = client.delete(
+            f"/api/v1/collections/{parent.id}/purge", headers=auth_headers
+        )
+
+        assert purged.status_code in (200, 204), purged.text
+
+    def test_refuses_to_move_a_collection_inside_a_trashed_one(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = build_collection(db_session, "Gone", trashed=True)
+        target = build_collection(db_session, "Child")
+        before = self._rows(db_session)
+
+        resp = client.patch(
+            f"/api/v1/collections/{target.id}",
+            json={"parent_id": parent.id},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["detail"]) == (404, "parent_not_found")
+        assert self._rows(db_session) == before
+
+    def test_moves_a_live_collection_out_of_a_trashed_parent(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = build_collection(db_session, "Gone", trashed=True)
+        stranded = build_collection(db_session, "Child", parent=parent)
+
+        resp = client.patch(
+            f"/api/v1/collections/{stranded.id}",
+            json={"parent_id": None},
+            headers=auth_headers,
+        )
+
+        assert (resp.status_code, resp.json()["parent_id"]) == (200, None)
+
+    @pytest.mark.parametrize("operation", ["rename", "move"])
+    def test_refuses_a_descendant_path_another_collection_holds(
+        self,
+        client: TestClient,
+        db_session: Session,
+        auth_headers: dict[str, str],
+        operation: str,
+    ) -> None:
+        # An orphan: its parent was purged, but the row still holds the path
+        # the moved collection's child would take.
+        build_collection(db_session, "Ghost", slug="kid", path="beta/kid", trashed=True)
+        if operation == "rename":
+            moved = build_collection(db_session, "Alpha")
+            payload: dict[str, object] = {"name": "Beta"}
+        else:
+            workshop = build_collection(db_session, "Workshop")
+            moved = build_collection(db_session, "Beta", parent=workshop)
+            payload = {"parent_id": None}
+        build_collection(db_session, "Kid", parent=moved)
+        before = self._rows(db_session)
+
+        resp = client.patch(
+            f"/api/v1/collections/{moved.id}", json=payload, headers=auth_headers
+        )
+
+        assert (resp.status_code, resp.json()["detail"]) == (
+            409,
+            "collection_path_conflict",
+        )
+        assert self._rows(db_session) == before
 
 
 class TestCollectionTextLimits:
@@ -762,6 +1130,33 @@ class TestDeleteCollection:
         assert resp.status_code == 409
         assert resp.json()["detail"] == "collection_has_models"
 
+    @pytest.mark.parametrize("sibling_path", ["Parts old", "Spare/Parts/Old"])
+    def test_a_recursive_delete_spares_a_collection_with_a_similar_path(
+        self,
+        client: TestClient,
+        db_session: Session,
+        auth_headers: dict[str, str],
+        sibling_path: str,
+    ) -> None:
+        doomed = taxonomy.resolve_or_create_collection(db_session, "Parts")
+        sibling = taxonomy.resolve_or_create_collection(db_session, sibling_path)
+        assert doomed is not None and sibling is not None
+        model = build_model(db_session, "kept", collection_id=sibling.id)
+        document = build_document(db_session, "kept", collection_id=sibling.id)
+
+        resp = client.delete(
+            f"/api/v1/collections/{doomed.id}?recursive=true", headers=auth_headers
+        )
+
+        assert resp.status_code == 204
+        db_session.refresh(sibling)
+        db_session.refresh(model)
+        db_session.refresh(document)
+        assert sibling.deleted_at is None
+        assert document.deleted_at is None
+        assert model.deleted_at is None
+        assert model.collection_id == sibling.id
+
     def test_a_recursive_delete_trashes_every_descendant(
         self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
     ) -> None:
@@ -866,6 +1261,114 @@ class TestDeleteCollection:
         assert model.deleted_at is None
         assert model.collection_id == child.id
         assert db_session.get(MultipartModel, aggregate.id) is not None
+
+    def test_delete_refuses_a_collection_that_holds_a_document(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        # A live document left in a trashed collection is listed nowhere and
+        # blocks the collection's purge, so the delete refuses up front.
+        manuals = taxonomy.resolve_or_create_collection(db_session, "Manuals")
+        assert manuals is not None
+        document = build_document(db_session, collection_id=manuals.id)
+        db_session.commit()
+
+        resp = client.delete(f"/api/v1/collections/{manuals.id}", headers=auth_headers)
+
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "collection_has_documents"
+        db_session.refresh(manuals)
+        db_session.refresh(document)
+        assert manuals.deleted_at is None
+        assert document.deleted_at is None
+
+    def test_delete_refuses_a_collection_whose_trashed_child_holds_a_document(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = taxonomy.resolve_or_create_collection(db_session, "Shelf")
+        assert parent is not None
+        child = build_collection(db_session, "Old", parent=parent, trashed=True)
+        build_document(db_session, collection_id=child.id)
+        db_session.commit()
+
+        resp = client.delete(f"/api/v1/collections/{parent.id}", headers=auth_headers)
+
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "collection_has_documents"
+
+    def test_delete_ignores_a_trashed_document(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        manuals = taxonomy.resolve_or_create_collection(db_session, "Binned")
+        assert manuals is not None
+        build_document(db_session, collection_id=manuals.id, trashed=True)
+        db_session.commit()
+
+        resp = client.delete(f"/api/v1/collections/{manuals.id}", headers=auth_headers)
+
+        assert resp.status_code == 204
+
+    def test_a_recursive_delete_trashes_a_document_in_the_tree(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = taxonomy.resolve_or_create_collection(db_session, "Docs")
+        child = taxonomy.resolve_or_create_collection(db_session, "Docs/Guides")
+        assert parent is not None and child is not None
+        document = build_document(db_session, collection_id=child.id)
+        db_session.commit()
+
+        resp = client.delete(
+            f"/api/v1/collections/{parent.id}?recursive=true", headers=auth_headers
+        )
+
+        assert resp.status_code == 204
+        db_session.refresh(document)
+        assert document.deleted_at is not None
+
+    def test_a_recursive_delete_restores_its_documents_to_the_library_root(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = taxonomy.resolve_or_create_collection(db_session, "Papers")
+        assert parent is not None
+        document = build_document(db_session, collection_id=parent.id)
+        db_session.commit()
+
+        client.delete(
+            f"/api/v1/collections/{parent.id}?recursive=true", headers=auth_headers
+        )
+
+        db_session.refresh(document)
+        assert document.collection_id is None
+
+    def test_a_recursive_delete_lists_its_documents_in_the_document_trash(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = taxonomy.resolve_or_create_collection(db_session, "Leaflets")
+        assert parent is not None
+        document = build_document(db_session, collection_id=parent.id)
+        db_session.commit()
+        document_id = document.id
+
+        client.delete(
+            f"/api/v1/collections/{parent.id}?recursive=true", headers=auth_headers
+        )
+
+        trash = client.get("/api/v1/documents/trash", headers=auth_headers)
+        assert [item["id"] for item in trash.json()] == [document_id]
+
+    def test_a_recursive_delete_leaves_its_documents_out_of_the_document_list(
+        self, client: TestClient, db_session: Session, auth_headers: dict[str, str]
+    ) -> None:
+        parent = taxonomy.resolve_or_create_collection(db_session, "Brochures")
+        assert parent is not None
+        build_document(db_session, collection_id=parent.id)
+        db_session.commit()
+
+        client.delete(
+            f"/api/v1/collections/{parent.id}?recursive=true", headers=auth_headers
+        )
+
+        listing = client.get("/api/v1/documents", headers=auth_headers)
+        assert listing.json() == []
 
     def test_delete_leaf_no_children_no_models(
         self, client: TestClient, db_session: Session, auth_headers: dict[str, str]

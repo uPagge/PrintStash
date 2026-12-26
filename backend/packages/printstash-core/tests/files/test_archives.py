@@ -29,6 +29,7 @@ the library by asking for it by name.
 
 from __future__ import annotations
 
+import hashlib
 import zipfile
 from pathlib import Path
 
@@ -216,6 +217,57 @@ class TestInspectArchive:
 
 
 class TestVerifyArchiveContents:
+    def test_bounds_review_blocks_before_reporting_each_entry(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "bundle.zip"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("a.stl", b"a" * (256 * 1024 + 1))
+            archive.writestr("b.stl", b"b")
+        limit = 512 * 1024
+        events = []
+
+        verify_archive_contents(
+            path,
+            _inspect(path, max_entry_bytes=limit, max_total_bytes=limit),
+            max_entry_bytes=limit,
+            on_chunk=lambda: events.append("chunk"),
+            on_entry=lambda i, total: events.append((i, total)),
+        )
+
+        assert events == ["chunk", "chunk", (1, 2), "chunk", (2, 2)]
+        assert list(tmp_path.iterdir()) == [path]
+
+    def test_cancellation_between_review_blocks_stops_before_progress(
+        self, tmp_path: Path
+    ) -> None:
+        path = _archive(
+            tmp_path / "bundle.zip", {"a.stl": bytes(512 * 1024), "b.stl": b"next"}
+        )
+        limit = 1024 * 1024
+        chunks = 0
+
+        class Cancelled(BaseException):
+            pass
+
+        def cancel_on_second_block() -> None:
+            nonlocal chunks
+            chunks += 1
+            if chunks == 2:
+                raise Cancelled
+
+        with pytest.raises(Cancelled):
+            verify_archive_contents(
+                path,
+                _inspect(path, max_entry_bytes=limit, max_total_bytes=limit),
+                max_entry_bytes=limit,
+                on_chunk=cancel_on_second_block,
+                on_entry=lambda *_: pytest.fail("reported an unfinished entry"),
+            )
+
+        assert chunks == 2
+        assert list(tmp_path.iterdir()) == [path]
+
     def test_decompresses_supported_files_before_review(self, tmp_path: Path) -> None:
         path = _archive(
             tmp_path / "bundle.zip",
@@ -260,6 +312,24 @@ class TestVerifyArchiveContents:
                 path,
                 _inspect(path),
                 max_entry_bytes=4,
+                on_chunk=lambda: None,
+                on_entry=lambda _processed, _total: None,
+            )
+
+    def test_refuses_an_entry_shorter_than_its_reviewed_size(
+        self, tmp_path: Path
+    ) -> None:
+        path = _archive(tmp_path / "bundle.zip", {"part.stl": b"solid"})
+        entries = _inspect(path)
+        # The review manifest promised more bytes than the entry holds: the
+        # archive changed or lied after inspection, so nothing is trusted.
+        entries[0].size_bytes += 1
+
+        with pytest.raises(ArchivePolicyError, match="archive_invalid"):
+            verify_archive_contents(
+                path,
+                entries,
+                max_entry_bytes=1024,
                 on_chunk=lambda: None,
                 on_entry=lambda _processed, _total: None,
             )
@@ -318,6 +388,87 @@ class TestExtractSelected:
         # The archive's own name never reaches the filesystem: the caller
         # supplies an opaque staged name and keeps the original as metadata.
         assert extracted[0][0].name == "generated.stl"
+
+    def test_refuses_a_digest_across_several_entries(self, tmp_path: Path) -> None:
+        path = _archive(tmp_path / "bundle.zip", {"a.stl": b"a", "b.stl": b"b"})
+        staging = tmp_path / "staging"
+
+        with pytest.raises(ValueError, match="archive_digest_requires_single_entry"):
+            extract_selected(
+                path,
+                ["a.stl", "b.stl"],
+                staging_dir=staging,
+                max_entry_bytes=1024,
+                importable_suffixes=set(FILE_TYPES),
+                digest=hashlib.sha256(),
+            )
+
+        assert not staging.exists()
+
+    def test_stages_one_entry_from_an_already_open_archive(
+        self, tmp_path: Path
+    ) -> None:
+        path = _archive(
+            tmp_path / "bundle.zip", {"a.stl": b"first", "b.stl": b"second"}
+        )
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        digest = hashlib.sha256()
+
+        with zipfile.ZipFile(path) as archive:
+            extracted = extract_selected(
+                archive,
+                ["b.stl"],
+                staging_dir=staging,
+                max_entry_bytes=1024,
+                importable_suffixes=set(FILE_TYPES),
+                name_factory=lambda suffix: f"staged{suffix}",
+                digest=digest,
+            )
+            # The caller keeps ownership of an archive it handed in.
+            assert archive.fp is not None
+
+        assert extracted == [(staging / "staged.stl", "b.stl")]
+        assert extracted[0][0].read_bytes() == b"second"
+        assert digest.hexdigest() == hashlib.sha256(b"second").hexdigest()
+
+    def test_stages_nothing_for_a_name_missing_from_an_open_archive(
+        self, tmp_path: Path
+    ) -> None:
+        path = _archive(tmp_path / "bundle.zip", {"a.stl": b"first"})
+        staging = tmp_path / "staging"
+        staging.mkdir()
+
+        with zipfile.ZipFile(path) as archive:
+            extracted = extract_selected(
+                archive,
+                ["missing.stl"],
+                staging_dir=staging,
+                max_entry_bytes=1024,
+                importable_suffixes=set(FILE_TYPES),
+            )
+
+        assert extracted == []
+        assert list(staging.iterdir()) == []
+
+    def test_skips_a_selected_directory_entry(self, tmp_path: Path) -> None:
+        path = tmp_path / "bundle.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.mkdir("parts.stl")
+            archive.writestr("parts.stl/a.stl", b"solid")
+        staging = tmp_path / "staging"
+        staging.mkdir()
+
+        extracted = extract_selected(
+            path,
+            ["parts.stl/", "parts.stl/a.stl"],
+            staging_dir=staging,
+            max_entry_bytes=1024,
+            importable_suffixes=set(FILE_TYPES),
+            name_factory=lambda suffix: f"staged{suffix}",
+        )
+
+        assert extracted == [(staging / "staged.stl", "parts.stl/a.stl")]
 
 
 class TestSafeEntryName:
@@ -688,6 +839,38 @@ class TestExtractionCancellation:
         assert raised.value is cancellation
         assert (staging / "first.stl").read_bytes() == b"first"
         assert archive.read_bytes() == original
+
+    def test_tolerates_a_staged_file_already_gone_during_cleanup(self, tmp_path):
+        archive = _archive(
+            tmp_path / "bundle.zip", {"a.stl": b"first", "b.stl": b"second"}
+        )
+        staging = tmp_path / "staging"
+        names = iter(("first.stl", "second.stl"))
+        cancellation = KeyboardInterrupt("cancelled entry")
+        entries = 0
+
+        def checkpoint():
+            nonlocal entries
+            entries += 1
+            if entries == 2:
+                (staging / "first.stl").unlink()
+                raise cancellation
+
+        with pytest.raises(KeyboardInterrupt) as raised:
+            extract_selected(
+                archive,
+                ["a.stl", "b.stl"],
+                staging_dir=staging,
+                max_entry_bytes=1024,
+                importable_suffixes={".stl"},
+                name_factory=lambda _suffix: next(names),
+                on_entry=checkpoint,
+            )
+
+        assert raised.value is cancellation
+        # A file someone else already removed is not a cleanup failure.
+        assert getattr(raised.value, "__notes__", []) == []
+        assert list(staging.iterdir()) == []
 
     def test_preserves_a_collided_destination(self, tmp_path):
         archive = _archive(

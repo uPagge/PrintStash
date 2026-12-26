@@ -18,6 +18,20 @@ Run standalone::
 
 Register the printer with ``moonraker_url=http://HOST:PORT`` and (if testing
 Spoolman) the Spoolman base URL ``http://HOST:PORT/spoolman``.
+
+Every fault is off unless asked for. ``--start-reply`` decides what one start command
+does and answers, repeated for the following ones, and later starts answer normally.
+``--report-fault`` delivers the WebSocket's status reports late, repeated or out of
+order, and HTTP queries keep telling the truth. ``--no-history`` leaves out the
+optional history component, so nothing says how an earlier print ended.
+
+``--controls`` adds what somebody at the machine can do, under ``/emulator/``: move
+the clock of a print, end it, or use the printer's own screen. It also lists what the
+printer received, with the bytes of each file at that moment, refuses a start while it
+prints and a change of the file that it prints, keeps cancelled and failed runs in the
+history, and leaves the first tenth of a print out of ``print_duration``, as Moonraker does
+until the first filament flows. ``--benches`` serves more printers of the same kind from this
+process, the second one under ``/bench-2`` and so on.
 """
 
 from __future__ import annotations
@@ -27,7 +41,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from hashlib import sha256
 from typing import Any, Optional
 
@@ -36,10 +50,12 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
 from .print_sim import PrintSim
+from .printer_faults import ReportFault, ReportFeed, StartReply
 
 # How often the WebSocket pushes a status update. Real Moonraker is faster; this
 # is snappy enough for tests while keeping log noise down.
 PUSH_INTERVAL_S = 0.5
+FLOWING = 0.9
 
 
 class MockState:
@@ -52,11 +68,36 @@ class MockState:
         total_seconds: float,
         print_seconds: float,
         api_key: Optional[str] = None,
+        native_spoolman: bool = True,
+        keeps_history: bool = True,
+        moonraker_instance_id: str | None = None,
+        announce_history_start: bool = False,
+        uncertain_spoolman_use: bool = False,
+        start_replies: Sequence[StartReply] = (),
+        late_start_s: float = 0.0,
+        report_faults: Collection[ReportFault] = (),
+        spool_grams: Sequence[float] = (1000.0,),
+        controls: bool = False,
     ) -> None:
+        self._skipped = 0.0
         self.sim = PrintSim(
-            total_mm=total_mm, total_seconds=total_seconds, print_seconds=print_seconds
+            total_mm=total_mm,
+            total_seconds=total_seconds,
+            print_seconds=print_seconds,
+            monotonic=lambda: time.monotonic() + self._skipped,
         )
+        self.controls = controls
+        self.received: list[dict[str, str]] = []
         self.api_key = api_key
+        self.native_spoolman = native_spoolman
+        self.keeps_history = keeps_history
+        self.moonraker_instance_id = moonraker_instance_id
+        self.announce_history_start = announce_history_start
+        self.uncertain_spoolman_use = uncertain_spoolman_use
+        self.spoolman_use_count = 0
+        self.start_replies = list(start_replies)
+        self.late_start_s = late_start_s
+        self.report_faults = set(report_faults)
 
         self.files: list[dict] = [
             {"path": "existing.gcode", "size": 42, "modified": time.time()}
@@ -72,6 +113,11 @@ class MockState:
         self.config_save_unconfirmed = False
         self.history: list[dict] = []
         self._job_id = 0
+        self._job_started_at: float | None = None
+        # Moonraker's ``spoolman`` component: the active spool, and every spool
+        # made active while the current job ran (reported as ``spool_ids``).
+        self.active_spool_id: int | None = None
+        self._job_spool_ids: list[int] = []
         self.position = [0.0, 0.0, 0.0, 0.0]
         self.origin = [0.0, 0.0, 0.0, 0.0]
         self.axis_minimum = [0.0, 0.0, 0.0, 0.0]
@@ -100,21 +146,74 @@ class MockState:
             "vendor": {"id": 1, "name": "MockVendor"},
         }
         self.spools: dict[int, dict] = {
-            1: {
-                "id": 1,
+            number: {
+                "id": number,
                 "registered": "2024-01-01T00:00:00Z",
-                "remaining_weight": 1000.0,
+                "remaining_weight": grams,
                 "used_weight": 0.0,
                 "remaining_length": 330000.0,
                 "archived": False,
                 "filament": filament,
             }
+            for number, grams in enumerate(spool_grams, start=1)
         }
 
     # -- simulation ---------------------------------------------------------
 
+    def advance(self, print_seconds: float) -> None:
+        """Move the clock of the print, in seconds of the print itself."""
+        self._skipped += print_seconds / self.sim.speed
+        self.status()
+
+    def fail(self) -> None:
+        self.sim.fail()
+        self._record_unfinished("error")
+
+    def receive(self, command: str, filename: str = "") -> None:
+        content = self.file_contents.get(filename, b"")
+        self.received.append(
+            {
+                "command": command,
+                "file": filename,
+                "sha256": sha256(content).hexdigest() if filename else "",
+            }
+        )
+
+    def refuses_start(self) -> bool:
+        """Klipper answers "SD busy" while it prints, but not while it is paused."""
+        return self.controls and self.status()["print_stats"]["state"] == "printing"
+
+    def refuses_change(self, filename: str) -> bool:
+        """Moonraker keeps the file that is on the table, paused or not."""
+        self.status()
+        return self.controls and self.sim.is_active() and self.sim.filename == filename
+
+    def _printed(self) -> float:
+        """The seconds of the print in which filament flowed, with controls a part of all."""
+        return self.sim.elapsed() * (FLOWING if self.controls else 1.0)
+
+    def _record_unfinished(self, status: str) -> None:
+        if self.controls:
+            self._record_history(status)
+
     def start(self, filename: str) -> None:
+        self.status()
+        if self.sim.is_active():
+            self._record_unfinished("cancelled")
         self.sim.start(filename)
+        self._job_started_at = time.time()
+        self._job_spool_ids = []
+        self._track_spool()
+
+    def set_active_spool(self, spool_id: int | None) -> None:
+        self.active_spool_id = spool_id
+        if self.sim.is_active():
+            self._track_spool()
+
+    def _track_spool(self) -> None:
+        spool_id = self.active_spool_id
+        if spool_id is not None and spool_id not in self._job_spool_ids:
+            self._job_spool_ids.append(spool_id)
 
     def pause(self) -> None:
         self.sim.pause()
@@ -123,7 +222,10 @@ class MockState:
         self.sim.resume()
 
     def cancel(self) -> None:
+        active = self.sim.is_active()
         self.sim.cancel()
+        if active:
+            self._record_unfinished("cancelled")
 
     def emergency_stop(self) -> None:
         self.sim.emergency_stop()
@@ -142,6 +244,10 @@ class MockState:
                     self.origin[index] = 0.0
             case ["G1", target]:
                 self._move(target)
+            case ["SDCARD_RESET_FILE"]:
+                # Latch a finished run into history before its state is cleared.
+                self.status()
+                self.sim.reset_file()
             case ["M104", target]:
                 self.heater_targets["extruder"] = self._gcode_value(target, "S")
             case ["M140", target]:
@@ -193,20 +299,50 @@ class MockState:
                 raise ValueError("Move out of range")
         self.position[index] = new_position
 
-    def _record_history(self) -> None:
+    def _record_history(self, status: str = "completed") -> None:
         self._job_id += 1
+        ended = time.time()
         self.history.insert(
             0,
             {
-                "job_id": str(self._job_id),
+                "job_id": f"{self._job_id:06X}",
                 "filename": self.sim.filename,
-                "status": "completed",
-                "filament_used": self.sim.total_mm,
-                "print_duration": self.sim.total_seconds,
-                "total_duration": self.sim.total_seconds,
-                "end_time": time.time(),
+                "status": status,
+                "filament_used": self.sim.filament_used(),
+                "print_duration": self._printed(),
+                "total_duration": self.sim.elapsed(),
+                "start_time": self._job_started_at
+                if self._job_started_at is not None
+                else ended - self.sim.total_seconds,
+                "end_time": ended,
+                "auxiliary_data": [
+                    {
+                        "provider": "spoolman",
+                        "name": "spool_ids",
+                        "value": list(self._job_spool_ids),
+                        "description": "Spool IDs used",
+                        "units": None,
+                    }
+                ]
+                if self._job_spool_ids
+                else [],
             },
         )
+
+    def active_history_job(self) -> dict[str, Any] | None:
+        if (
+            not self.keeps_history
+            or not self.announce_history_start
+            or self._job_started_at is None
+            or not self.sim.is_active()
+        ):
+            return None
+        return {
+            "job_id": f"{self._job_id + 1:06X}",
+            "filename": self.sim.filename,
+            "start_time": self._job_started_at,
+            "status": "in_progress",
+        }
 
     def status(
         self, objects: Mapping[str, list[str] | None] | None = None
@@ -240,7 +376,7 @@ class MockState:
             "print_stats": {
                 "state": self.sim.state,
                 "filename": self.sim.filename,
-                "print_duration": round(elapsed, 2),
+                "print_duration": round(self._printed(), 2),
                 "total_duration": round(elapsed, 2),
                 "filament_used": filament_used,
                 "message": "",
@@ -291,12 +427,82 @@ class MockState:
         }
 
 
+def _add_controls(app: FastAPI, state: MockState) -> None:
+    """What somebody at the machine does and sees, apart from Moonraker's own API."""
+
+    def seen() -> dict[str, Any]:
+        stats = state.status()["print_stats"]
+        return {
+            "received": state.received,
+            "files": {
+                name: sha256(content).hexdigest()
+                for name, content in state.file_contents.items()
+            },
+            "state": stats["state"],
+            "filename": stats["filename"],
+        }
+
+    @app.get("/emulator/seen")
+    async def look() -> dict[str, Any]:
+        return seen()
+
+    @app.post("/emulator/advance")
+    async def advance(seconds: float) -> dict[str, Any]:
+        state.advance(seconds)
+        return seen()
+
+    @app.post("/emulator/finish")
+    async def finish() -> dict[str, Any]:
+        state.advance(state.sim.total_seconds)
+        return seen()
+
+    @app.post("/emulator/fail")
+    async def fail() -> dict[str, Any]:
+        state.fail()
+        return seen()
+
+    @app.post("/emulator/pause")
+    async def pause() -> dict[str, Any]:
+        state.pause()
+        return seen()
+
+    @app.post("/emulator/resume")
+    async def resume() -> dict[str, Any]:
+        state.resume()
+        return seen()
+
+    @app.post("/emulator/cancel")
+    async def cancel() -> dict[str, Any]:
+        state.cancel()
+        return seen()
+
+    @app.post("/emulator/clear")
+    async def clear() -> dict[str, Any]:
+        state.sim.reset_file()
+        return seen()
+
+    @app.post("/emulator/start")
+    async def start(filename: str) -> dict[str, Any]:
+        state.start(filename)
+        return seen()
+
+
 def create_app(
     *,
     total_mm: float = 1200.0,
     total_seconds: float = 600.0,
     print_seconds: float = 5.0,
     api_key: Optional[str] = None,
+    native_spoolman: bool = True,
+    keeps_history: bool = True,
+    moonraker_instance_id: str | None = None,
+    announce_history_start: bool = False,
+    uncertain_spoolman_use: bool = False,
+    start_replies: Sequence[StartReply] = (),
+    late_start_s: float = 0.0,
+    report_faults: Collection[ReportFault] = (),
+    spool_grams: Sequence[float] = (1000.0,),
+    controls: bool = False,
 ) -> tuple[FastAPI, MockState]:
     """Build the mock app and return it with its mutable state (for assertions)."""
     state = MockState(
@@ -304,6 +510,16 @@ def create_app(
         total_seconds=total_seconds,
         print_seconds=print_seconds,
         api_key=api_key,
+        native_spoolman=native_spoolman,
+        keeps_history=keeps_history,
+        moonraker_instance_id=moonraker_instance_id,
+        announce_history_start=announce_history_start,
+        uncertain_spoolman_use=uncertain_spoolman_use,
+        start_replies=start_replies,
+        late_start_s=late_start_s,
+        report_faults=report_faults,
+        spool_grams=spool_grams,
+        controls=controls,
     )
     app = FastAPI()
 
@@ -320,6 +536,22 @@ def create_app(
     def ok(result: Any) -> JSONResponse:
         return JSONResponse({"result": result})
 
+    def lost() -> Response:
+        """End the connection inside the reply, so its sender learns nothing."""
+        return Response(b"{", headers={"Content-Length": "64"})
+
+    def not_found() -> JSONResponse:
+        return JSONResponse({"error": {"code": 404}}, status_code=404)
+
+    def in_use() -> JSONResponse:
+        message = "File is loaded, the change is not permitted"
+        return JSONResponse(
+            {"error": {"code": 403, "message": message}}, status_code=403
+        )
+
+    if controls:
+        _add_controls(app, state)
+
     # -- Moonraker HTTP -----------------------------------------------------
 
     @app.get("/printer/info")
@@ -328,11 +560,38 @@ def create_app(
 
     @app.get("/server/info")
     async def server_info() -> JSONResponse:
-        return ok({"klippy_connected": True, "klippy_state": "ready"})
+        return ok(
+            {
+                "klippy_connected": True,
+                "klippy_state": "ready",
+                "components": [
+                    "database",
+                    *(["history"] if state.keeps_history else []),
+                    *(["spoolman"] if state.native_spoolman else []),
+                ],
+                "failed_components": [],
+            }
+        )
+
+    @app.get("/server/database/item")
+    async def database_item(namespace: str, key: str) -> JSONResponse:
+        if (
+            namespace != "moonraker"
+            or key != "instance_id"
+            or state.moonraker_instance_id is None
+        ):
+            return not_found()
+        return ok(
+            {"namespace": namespace, "key": key, "value": state.moonraker_instance_id}
+        )
 
     @app.get("/server/config")
     async def server_config() -> JSONResponse:
         return ok({"config": {}})
+
+    @app.get("/printer/objects/list")
+    async def objects_list() -> JSONResponse:
+        return ok({"objects": sorted(state.status())})
 
     @app.get("/printer/objects/query")
     async def query(request: Request) -> JSONResponse:
@@ -393,8 +652,20 @@ def create_app(
             return Response(status_code=404)
         return Response(state.config_files[path], media_type="application/octet-stream")
 
+    @app.get("/server/files/gcodes/{remote:path}")
+    async def download_file(remote: str) -> Response:
+        content = state.file_contents.get(remote)
+        if content is None:
+            return not_found()
+        return Response(content, media_type="application/octet-stream")
+
     @app.delete("/server/files/gcodes/{remote:path}")
     async def delete_file(remote: str) -> JSONResponse:
+        if state.refuses_change(remote):
+            state.receive("refused delete", remote)
+            return in_use()
+        state.receive("delete", remote)
+        state.file_contents.pop(remote, None)
         state.files = [f for f in state.files if f["path"] != remote]
         return ok({"item": {"path": remote, "root": "gcodes"}, "action": "delete_file"})
 
@@ -427,56 +698,148 @@ def create_app(
             )
         if isinstance(upload_file, UploadFile):
             name = upload_file.filename or "upload.gcode"
+            if state.refuses_change(name):
+                state.receive("refused upload", name)
+                return in_use()
             content = await upload_file.read()
             size = len(content)
             state.file_contents[name] = content
         else:
             name = "upload.gcode"
             size = 0
+        state.receive("upload", name)
         state.files = [f for f in state.files if f["path"] != name]
         state.files.append({"path": name, "size": size, "modified": time.time()})
-        started = str(form.get("print", "")).lower() in ("true", "1", "yes")
+        asked = str(form.get("print", "")).lower() in ("true", "1", "yes")
+        started = asked and not state.refuses_start()
         if started:
+            state.receive("start", name)
             state.start(name)
         return ok({"item": {"path": name, "root": "gcodes"}, "print_started": started})
 
     @app.post("/printer/print/start")
-    async def print_start(filename: str = "") -> JSONResponse:
+    async def print_start(filename: str = "") -> Response:
+        if state.refuses_start():
+            state.receive("refused start", filename)
+            return JSONResponse(
+                {"error": {"code": 400, "message": "SD busy"}}, status_code=400
+            )
+        state.receive("start", filename)
+        reply = state.start_replies.pop(0) if state.start_replies else StartReply.OK
+        if reply is StartReply.LOST_BEFORE_START:
+            return lost()
         state.start(filename)
+        if reply is StartReply.LOST_AFTER_START:
+            return lost()
+        if reply is StartReply.LATE:
+            await asyncio.sleep(state.late_start_s)
         return ok("ok")
 
     @app.post("/printer/print/pause")
     async def print_pause() -> JSONResponse:
+        state.receive("pause")
         state.pause()
         return ok("ok")
 
     @app.post("/printer/print/resume")
     async def print_resume() -> JSONResponse:
+        state.receive("resume")
         state.resume()
         return ok("ok")
 
     @app.post("/printer/print/cancel")
     async def print_cancel() -> JSONResponse:
+        state.receive("cancel")
         state.cancel()
         return ok("ok")
 
     @app.post("/printer/emergency_stop")
     async def emergency_stop() -> JSONResponse:
+        state.receive("emergency_stop")
         state.emergency_stop()
         return ok("ok")
 
     @app.post("/printer/gcode/script")
     async def gcode_script(script: str) -> JSONResponse:
+        state.receive(f"script {script}")
         try:
             state.run_gcode(script)
         except ValueError as exc:
             return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
         return ok("ok")
 
+    @app.get("/server/spoolman/spool_id")
+    async def spoolman_spool_id() -> JSONResponse:
+        if not state.native_spoolman:
+            return not_found()
+        return ok({"spool_id": state.active_spool_id})
+
+    @app.post("/server/spoolman/spool_id")
+    async def set_spoolman_spool_id(request: Request) -> JSONResponse:
+        if not state.native_spoolman:
+            return not_found()
+        body = await request.json()
+        spool_id = body.get("spool_id") if isinstance(body, dict) else None
+        if spool_id is not None and (
+            type(spool_id) is not int or spool_id not in state.spools
+        ):
+            return JSONResponse(
+                {"error": {"message": "Unknown spool"}}, status_code=400
+            )
+        state.set_active_spool(spool_id)
+        return ok({"spool_id": state.active_spool_id})
+
+    @app.get("/server/spoolman/status")
+    async def spoolman_status() -> JSONResponse:
+        if not state.native_spoolman:
+            return not_found()
+        return ok(
+            {
+                "spoolman_connected": True,
+                "spool_id": state.active_spool_id,
+                "pending_reports": [],
+            }
+        )
+
+    @app.get("/server/gcode_store")
+    async def gcode_store() -> JSONResponse:
+        """The lines of the console, which this printer does not keep."""
+        return ok({"gcode_store": []})
+
+    @app.get("/server/temperature_store")
+    async def temperature_store() -> JSONResponse:
+        """The heater samples kept so far. This printer keeps only its last one."""
+        heaters = state.status({"extruder": None, "heater_bed": None})
+        return ok(
+            {
+                name: {
+                    "temperatures": [heater["temperature"]],
+                    "targets": [heater["target"]],
+                }
+                for name, heater in heaters.items()
+            }
+        )
+
     @app.get("/server/history/list")
-    async def history_list(limit: int = 50) -> JSONResponse:
-        jobs = state.history[:limit]
-        return ok({"count": len(state.history), "jobs": jobs})
+    async def history_list(
+        limit: int = 50, order: str = "desc", since: float | None = None
+    ) -> JSONResponse:
+        if not state.keeps_history:
+            return not_found()
+        # Moonraker lists newest first unless asked otherwise, and ``since``
+        # keeps only runs that started after it.
+        active = state.active_history_job()
+        history = state.history if active is None else [active, *state.history]
+        jobs = [job for job in history if since is None or job["start_time"] > since]
+        if order == "asc":
+            jobs.reverse()
+        return ok({"count": len(jobs), "jobs": jobs[:limit]})
+
+    @app.get("/server/history/totals")
+    async def history_totals() -> JSONResponse:
+        if not state.keeps_history:
+            return not_found()
+        return ok({"job_totals": {"total_jobs": len(state.history)}})
 
     # -- Moonraker WebSocket ------------------------------------------------
 
@@ -486,18 +849,30 @@ def create_app(
         authenticated = state.api_key is None
 
         async def pusher(objects: dict[str, list[str] | None]) -> None:
+            announced: str | None = None
+            feed = ReportFeed(state.report_faults)
             while True:
                 await asyncio.sleep(PUSH_INTERVAL_S)
                 try:
-                    await ws.send_text(
-                        json.dumps(
+                    reports = feed.deliver((state.status(objects), time.time()))
+                    job = state.active_history_job()
+                    for report in reports:
+                        await ws.send_json(
                             {
                                 "jsonrpc": "2.0",
                                 "method": "notify_status_update",
-                                "params": [state.status(objects), time.time()],
+                                "params": list(report),
                             }
                         )
-                    )
+                    if job is not None and job["job_id"] != announced:
+                        announced = job["job_id"]
+                        await ws.send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notify_history_changed",
+                                "params": [{"action": "added", "job": job}],
+                            }
+                        )
                 except Exception:
                     return
 
@@ -603,11 +978,15 @@ def create_app(
         used = float(body.get("use_weight", 0.0))
         spool["remaining_weight"] = round(spool["remaining_weight"] - used, 4)
         spool["used_weight"] = round(spool.get("used_weight", 0.0) + used, 4)
+        state.spoolman_use_count += 1
+        if state.uncertain_spoolman_use:
+            state.uncertain_spoolman_use = False
+            return JSONResponse({"message": "use receipt unavailable"}, status_code=503)
         return spool
 
     @spool_app.get("/api/v1/setting/active_spool")
     async def active_spool() -> dict:
-        # None => no native Moonraker hook is decrementing; write-back proceeds.
+        # Preserve the legacy fake response. Ownership comes from Moonraker.
         return {"value": None}
 
     app.mount("/spoolman", spool_app)
@@ -622,17 +1001,97 @@ def main() -> None:
     parser.add_argument("--total-seconds", type=float, default=600.0)
     parser.add_argument("--print-seconds", type=float, default=5.0)
     parser.add_argument("--api-key", default=None)
+    parser.add_argument("--no-native-spoolman", action="store_true")
+    parser.add_argument(
+        "--no-history",
+        action="store_true",
+        help="Serve no print history, as a Moonraker without that component does.",
+    )
+    parser.add_argument("--moonraker-instance-id", default=None)
+    parser.add_argument("--announce-history-start", action="store_true")
+    parser.add_argument("--uncertain-spoolman-use", action="store_true")
+    parser.add_argument(
+        "--start-reply",
+        action="append",
+        default=[],
+        type=StartReply,
+        choices=list(StartReply),
+        help="What the next start does and answers. Repeat for the ones after it.",
+    )
+    parser.add_argument(
+        "--late-start-seconds",
+        type=float,
+        default=0.0,
+        help="How long a late start waits before it answers.",
+    )
+    parser.add_argument(
+        "--report-fault",
+        action="append",
+        default=[],
+        type=ReportFault,
+        choices=list(ReportFault),
+        help="How status reports reach a subscriber. Repeat to combine.",
+    )
+    parser.add_argument(
+        "--spool-grams",
+        action="append",
+        default=[],
+        type=float,
+        help="Filament left on the next spool. Repeat for more; one full spool if absent.",
+    )
+    parser.add_argument(
+        "--controls",
+        action="store_true",
+        help="Serve what somebody at the machine does and sees under /emulator/.",
+    )
+    parser.add_argument(
+        "--benches",
+        type=int,
+        default=1,
+        help="How many printers to serve. The second one is under /bench-2.",
+    )
+    parser.add_argument(
+        "--log-requests",
+        action="store_true",
+        help="Print every request received, so a caller can prove what never arrived.",
+    )
     args = parser.parse_args()
 
     import uvicorn
 
-    app, _ = create_app(
-        total_mm=args.total_mm,
-        total_seconds=args.total_seconds,
-        print_seconds=args.print_seconds,
-        api_key=args.api_key,
+    def bench(number: int) -> FastAPI:
+        instance = args.moonraker_instance_id
+        if instance is not None and number > 1:
+            instance = sha256(f"{instance} {number}".encode()).hexdigest()[:32]
+        printer, _ = create_app(
+            total_mm=args.total_mm,
+            total_seconds=args.total_seconds,
+            print_seconds=args.print_seconds,
+            api_key=args.api_key,
+            native_spoolman=not args.no_native_spoolman,
+            keeps_history=not args.no_history,
+            moonraker_instance_id=instance,
+            announce_history_start=args.announce_history_start,
+            uncertain_spoolman_use=args.uncertain_spoolman_use,
+            start_replies=args.start_reply,
+            late_start_s=args.late_start_seconds,
+            report_faults=args.report_fault,
+            spool_grams=args.spool_grams or (1000.0,),
+            controls=args.controls,
+        )
+        return printer
+
+    app = bench(1)
+    for number in range(2, args.benches + 1):
+        app.mount(f"/bench-{number}", bench(number))
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        # Report the OS-assigned port to test callers without an access log.
+        log_level="info" if args.port == 0 or args.log_requests else "warning",
+        access_log=args.port != 0,
     )
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

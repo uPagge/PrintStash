@@ -18,10 +18,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
-import stat
 from contextlib import contextmanager
-from functools import wraps
 from threading import get_ident
 
 import anyio
@@ -34,7 +31,7 @@ from starlette.requests import Request
 
 from app.api.command_actor import CommandActor
 from app.core import config
-from app.core.config import _overlay
+from app.core.config import _overlay, settings
 from app.core.time import utcnow
 from app.db.models import (
     BrowserDevice,
@@ -46,7 +43,9 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_session_factory, override_session_factory
-from app.modules.ingestion import inbox
+from app.modules.ingestion import staging_leases
+from app.modules.ingestion.inbox import capture_sessions, capture_slots
+from app.modules.storage import storage
 from app.modules.storage.storage_backend.runtime import get_backend
 from app.modules.storage.storage_deletion import process_storage_delete_intents
 from app.schemas.inbox import CaptureUploadSlotsCreate
@@ -125,7 +124,7 @@ def _slot_actor(session: Session, slot_id: str):
 def staging(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """Point staging at a throwaway directory so uploads land where we can see them."""
     monkeypatch.setitem(_overlay, "staging_dir", tmp_path)
-    inbox.settings.incoming_dir.mkdir(parents=True, exist_ok=True)
+    settings.incoming_dir.mkdir(parents=True, exist_ok=True)
     return tmp_path
 
 
@@ -144,37 +143,6 @@ def slots(client: TestClient, staging):
         return body["item"]["id"], body["slots"]
 
     return run
-
-
-@pytest.fixture
-def unsigned_capture_inode(
-    local_storage, staging, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Simulate high-bit inodes on the test volume for staging and publication."""
-    device = staging.stat().st_dev
-
-    def with_unsigned_inode(read_stat):
-        @wraps(read_stat)
-        def read(*args, **kwargs):
-            info = read_stat(*args, **kwargs)
-            if info.st_dev != device or not stat.S_ISREG(info.st_mode):
-                return info
-            fields = list(info)
-            fields[stat.ST_INO] = info.st_ino | (1 << 63)
-            return os.stat_result(
-                fields,
-                {
-                    "st_atime_ns": info.st_atime_ns,
-                    "st_mtime_ns": info.st_mtime_ns,
-                    "st_ctime_ns": info.st_ctime_ns,
-                },
-            )
-
-        return read
-
-    monkeypatch.setattr(os, "lstat", with_unsigned_inode(os.lstat))
-    monkeypatch.setattr(os, "stat", with_unsigned_inode(os.stat))
-    monkeypatch.setattr(os, "fstat", with_unsigned_inode(os.fstat))
 
 
 class TestCreateCaptureUploadSlots:
@@ -384,9 +352,9 @@ class TestCreateCaptureUploadSlots:
         self, client: TestClient, user_headers, staging, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         def full(*_args: object, **_kwargs: object):
-            raise inbox.staging_leases.StagingCapacityExceeded("staging_full")
+            raise staging_leases.StagingCapacityExceeded("staging_full")
 
-        monkeypatch.setattr(inbox, "create_capture_upload_slots", full)
+        monkeypatch.setattr(capture_sessions, "create_capture_upload_slots", full)
 
         response = client.post(
             "/api/v1/inbox/capture-upload-slots",
@@ -409,7 +377,7 @@ class TestCreateCaptureUploadSlots:
 
 class TestPutCaptureUploadSlot:
     def test_finalizes_a_whole_upload_with_an_unsigned_inode(
-        self, client: TestClient, user_headers, slots, unsigned_capture_inode
+        self, client: TestClient, user_headers, slots, unsigned_filesystem_identities
     ) -> None:
         headers = user_headers("unsigned-inode-whole")
         item_id, opened = slots(headers)
@@ -428,13 +396,76 @@ class TestPutCaptureUploadSlot:
         assert finalized.status_code == 200, finalized.text
         assert finalized.json()["state"] == "review"
 
+    @pytest.mark.parametrize(
+        ("filename", "content"),
+        [
+            pytest.param("bracket.stl", "stl", id="mesh"),
+            pytest.param("plate.3mf", "3mf", id="project"),
+        ],
+    )
+    def test_imports_a_reviewed_capture_with_unsigned_identities(
+        self,
+        client: TestClient,
+        user_headers,
+        work_engine,
+        staging,
+        unsigned_filesystem_identities,
+        filename,
+        content,
+    ) -> None:
+        from tests.factories.content import binary_stl, three_mf
+
+        body = binary_stl() if content == "stl" else three_mf()
+        payload = _create_payload(body)
+        payload["files"][0].update(id="package", filename=filename)
+        headers = user_headers(f"unsigned-identity-{content}", is_superuser=True)
+        created = client.post(
+            "/api/v1/inbox/capture-upload-slots", headers=headers, json=payload
+        )
+        assert created.status_code == 201, created.text
+        item_id = created.json()["item"]["id"]
+        slot = created.json()["slots"][0]
+        uploaded = client.put(
+            f"/api/v1/inbox/capture-upload-slots/{slot['id']}",
+            headers={**headers, **OCTET},
+            content=body,
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        finalized = client.post(
+            f"/api/v1/inbox/{item_id}/capture-upload-finalize", headers=headers
+        )
+        assert finalized.status_code == 200, finalized.text
+        assert finalized.json()["state"] == "review"
+
+        imported = client.post(
+            f"/api/v1/inbox/{item_id}/import",
+            headers=headers,
+            json={"selected_ids": ["package"]},
+        )
+        assert imported.status_code == 200, imported.text
+        work_engine.drain()
+
+        receipt = client.get(f"/api/v1/inbox/{item_id}", headers=headers).json()
+        assert receipt["state"] == "completed", (
+            receipt["error_code"],
+            receipt["results"],
+        )
+        [result] = receipt["results"]
+        assert result["state"] == "imported", result
+        assert result["error_code"] is None
+        stored = client.get(
+            f"/api/v1/files/{result['file_id']}/download", headers=headers
+        )
+        assert stored.status_code == 200, stored.text
+        assert stored.content == body
+
     def test_removes_a_canceled_upload_with_an_unsigned_inode(
         self,
         client: TestClient,
         db_session,
         user_headers,
         slots,
-        unsigned_capture_inode,
+        unsigned_filesystem_identities,
     ) -> None:
         headers = user_headers("unsigned-inode-cancel")
         item_id, opened = slots(headers)
@@ -543,9 +574,7 @@ class TestPutCaptureUploadSlot:
                     )
                 ).one()
                 assert ownership.state == StorageObjectState.COMMITTED
-                assert not inbox.staging_leases.capture_slot_staging_path(
-                    slot_id
-                ).exists()
+                assert not staging_leases.capture_slot_staging_path(slot_id).exists()
             finalized = client.post(
                 f"/api/v1/inbox/{opened['item']['id']}/capture-upload-finalize",
                 headers=headers,
@@ -744,9 +773,9 @@ class TestPutCaptureUploadSlot:
         _, opened = slots(headers)
 
         def too_large(*_args: object, **_kwargs: object):
-            raise inbox.storage.UploadTooLarge("upload_too_large")
+            raise storage.UploadTooLarge("upload_too_large")
 
-        monkeypatch.setattr(inbox, "upload_capture_slot", too_large)
+        monkeypatch.setattr(capture_slots, "upload_capture_slot", too_large)
 
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(
@@ -771,9 +800,9 @@ class TestPutCaptureUploadSlot:
         _, opened = slots(headers)
 
         def taken(*_args: object, **_kwargs: object):
-            raise inbox.staging_leases.StagingLeaseError("staging_lease_conflict")
+            raise staging_leases.StagingLeaseError("staging_lease_conflict")
 
-        monkeypatch.setattr(inbox.staging_leases, "prepare_capture_slot_staging", taken)
+        monkeypatch.setattr(staging_leases, "prepare_capture_slot_staging", taken)
 
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(
@@ -796,7 +825,7 @@ class TestPutCaptureUploadSlot:
         headers = user_headers("slot-cleanup-fails")
         _, opened = slots(headers)
 
-        real = inbox.staging_leases.remove_capture_slot_staging
+        real = staging_leases.remove_capture_slot_staging
         calls = {"n": 0}
 
         def exploding_after_publish(*args: object, **kwargs: object):
@@ -808,7 +837,7 @@ class TestPutCaptureUploadSlot:
             raise RuntimeError("staging ledger unavailable")
 
         monkeypatch.setattr(
-            inbox.staging_leases,
+            staging_leases,
             "remove_capture_slot_staging",
             exploding_after_publish,
         )
@@ -893,7 +922,7 @@ class TestCaptureUploadParts:
         )
 
     def test_resumes_an_upload_with_an_unsigned_inode(
-        self, client: TestClient, user_headers, slots, unsigned_capture_inode
+        self, client: TestClient, user_headers, slots, unsigned_filesystem_identities
     ) -> None:
         headers = user_headers("unsigned-inode-parts")
         item_id, opened = slots(headers, self.DATA)
@@ -1126,7 +1155,7 @@ class TestCaptureUploadExecution:
         _, opened = slots(user_headers("slot-responsive-spool"))
         slot_id = opened[0]["id"]
         wait_for_loop, observations = loop_handshake
-        original_open = inbox.staging_leases.open_capture_slot_staging
+        original_open = staging_leases.open_capture_slot_staging
 
         @contextmanager
         def delayed_open(*args, **kwargs):
@@ -1140,9 +1169,7 @@ class TestCaptureUploadExecution:
 
                 yield Writer()
 
-        monkeypatch.setattr(
-            inbox.staging_leases, "open_capture_slot_staging", delayed_open
-        )
+        monkeypatch.setattr(staging_leases, "open_capture_slot_staging", delayed_open)
         uploaded = await inbox_api.put_capture_upload_slot(
             slot_id,
             _put_request(slot_id, _receives(b"slot-", b"owned"), content_length=None),
@@ -1162,7 +1189,7 @@ class TestCaptureUploadExecution:
         _, opened = slots(user_headers("slot-bounded-chunks"))
         slot_id = opened[0]["id"]
         written = bytearray()
-        original_open = inbox.staging_leases.open_capture_slot_staging
+        original_open = staging_leases.open_capture_slot_staging
 
         @contextmanager
         def observed_open(*args, **kwargs):
@@ -1188,9 +1215,7 @@ class TestCaptureUploadExecution:
                 "more_body": chunk != b"owned",
             }
 
-        monkeypatch.setattr(
-            inbox.staging_leases, "open_capture_slot_staging", observed_open
-        )
+        monkeypatch.setattr(staging_leases, "open_capture_slot_staging", observed_open)
         uploaded = await inbox_api.put_capture_upload_slot(
             slot_id,
             _put_request(slot_id, receive, content_length=None),
@@ -1230,7 +1255,7 @@ class TestCaptureUploadExecution:
         slot = db_session.get(CaptureUploadSlot, slot_id)
         assert slot.state == CaptureUploadSlotState.PENDING
         assert not get_backend().exists(slot.storage_key)
-        assert not inbox.staging_leases.capture_slot_staging_path(slot_id).exists()
+        assert not staging_leases.capture_slot_staging_path(slot_id).exists()
         assert db_session.exec(
             select(StagingLease).where(StagingLease.capture_upload_slot_id == slot_id)
         ).one()
@@ -1284,7 +1309,7 @@ class TestCaptureUploadExecution:
         slot_id = opened[0]["id"]
         owner = _slot_actor(db_session, slot_id)
         wait_for_loop, observations = loop_handshake
-        original_open = inbox.staging_leases.open_capture_slot_staging
+        original_open = staging_leases.open_capture_slot_staging
         contexts = []
         targets = []
 
@@ -1313,9 +1338,7 @@ class TestCaptureUploadExecution:
             await anyio.sleep(0)
             raise AssertionError("cancelled receive must not continue")
 
-        monkeypatch.setattr(
-            inbox.staging_leases, "open_capture_slot_staging", retain_context
-        )
+        monkeypatch.setattr(staging_leases, "open_capture_slot_staging", retain_context)
         with anyio.CancelScope() as scope:
             await inbox_api.put_capture_upload_slot(
                 slot_id,
@@ -1335,7 +1358,7 @@ class TestCaptureUploadExecution:
         slot = db_session.get(CaptureUploadSlot, slot_id)
         assert slot.state == CaptureUploadSlotState.PENDING
         assert not get_backend().exists(slot.storage_key)
-        assert not inbox.staging_leases.capture_slot_staging_path(slot_id).exists()
+        assert not staging_leases.capture_slot_staging_path(slot_id).exists()
         assert db_session.exec(
             select(StagingLease).where(StagingLease.capture_upload_slot_id == slot_id)
         ).one()
@@ -1472,7 +1495,7 @@ class TestCaptureCommandOwnership:
         _, opened = slots(headers)
         slot_id = opened[0]["id"]
         wait_for_loop, observations = loop_handshake
-        original_open = inbox.staging_leases.open_capture_slot_staging
+        original_open = staging_leases.open_capture_slot_staging
 
         @contextmanager
         def delayed_open(*args, **kwargs):
@@ -1490,9 +1513,7 @@ class TestCaptureCommandOwnership:
             yield b"slot-"
             yield b"owned"
 
-        monkeypatch.setattr(
-            inbox.staging_leases, "open_capture_slot_staging", delayed_open
-        )
+        monkeypatch.setattr(staging_leases, "open_capture_slot_staging", delayed_open)
         response = await _asgi_capture_upload(app, headers, slot_id, body())
         db_session.expire_all()
         slot = db_session.get(CaptureUploadSlot, slot_id)
@@ -1529,7 +1550,7 @@ class TestCaptureCommandOwnership:
         slot = db_session.get(CaptureUploadSlot, slot_id)
         assert slot is not None and slot.state is CaptureUploadSlotState.PENDING
         assert not get_backend().exists(slot.storage_key)
-        assert not inbox.staging_leases.capture_slot_staging_path(slot_id).exists()
+        assert not staging_leases.capture_slot_staging_path(slot_id).exists()
         assert db_session.exec(
             select(StagingLease).where(StagingLease.capture_upload_slot_id == slot_id)
         ).one()
@@ -1570,7 +1591,7 @@ class TestCaptureCommandOwnership:
         slot = db_session.get(CaptureUploadSlot, slot_id)
         assert slot is not None and slot.state is CaptureUploadSlotState.PENDING
         assert not get_backend().exists(slot.storage_key)
-        assert not inbox.staging_leases.capture_slot_staging_path(slot_id).exists()
+        assert not staging_leases.capture_slot_staging_path(slot_id).exists()
         assert capture_command_sessions.active_count == 0
 
     @pytest.mark.asyncio
@@ -1588,7 +1609,7 @@ class TestCaptureCommandOwnership:
         headers = user_headers("capture-asgi-cancel")
         _, opened = slots(headers)
         slot_id = opened[0]["id"]
-        original_open = inbox.staging_leases.open_capture_slot_staging
+        original_open = staging_leases.open_capture_slot_staging
         targets = []
 
         @contextmanager
@@ -1604,9 +1625,7 @@ class TestCaptureCommandOwnership:
             await anyio.sleep(0)
             raise AssertionError("cancelled network body must not continue")
 
-        monkeypatch.setattr(
-            inbox.staging_leases, "open_capture_slot_staging", observed_open
-        )
+        monkeypatch.setattr(staging_leases, "open_capture_slot_staging", observed_open)
         with anyio.CancelScope() as scope:
             await _asgi_capture_upload(app, headers, slot_id, body())
         assert scope.cancelled_caught
@@ -1616,7 +1635,7 @@ class TestCaptureCommandOwnership:
         slot = db_session.get(CaptureUploadSlot, slot_id)
         assert slot is not None and slot.state is CaptureUploadSlotState.PENDING
         assert not get_backend().exists(slot.storage_key)
-        assert not inbox.staging_leases.capture_slot_staging_path(slot_id).exists()
+        assert not staging_leases.capture_slot_staging_path(slot_id).exists()
         assert db_session.exec(
             select(StagingLease).where(StagingLease.capture_upload_slot_id == slot_id)
         ).one()
@@ -1675,7 +1694,7 @@ class TestCaptureCommandOwnership:
             slot = db_session.get(CaptureUploadSlot, slot_id)
             assert slot is not None and slot.state is CaptureUploadSlotState.PENDING
             assert not get_backend().exists(slot.storage_key)
-            assert not inbox.staging_leases.capture_slot_staging_path(slot_id).exists()
+            assert not staging_leases.capture_slot_staging_path(slot_id).exists()
             assert db_session.exec(
                 select(StagingLease).where(
                     StagingLease.capture_upload_slot_id == slot_id
@@ -1896,11 +1915,9 @@ class TestIncrementalCoverCapacity:
         self, client, db_session, user_headers, staging, monkeypatch
     ):
         def full(*_args, **_kwargs):
-            raise inbox.staging_leases.StagingCapacityExceeded(
-                "staging_capacity_exceeded"
-            )
+            raise staging_leases.StagingCapacityExceeded("staging_capacity_exceeded")
 
-        monkeypatch.setattr(inbox.staging_leases, "_ensure_capacity", full)
+        monkeypatch.setattr(staging_leases, "_ensure_capacity", full)
         payload = _create_payload()
         cover = {
             **payload["files"][0],

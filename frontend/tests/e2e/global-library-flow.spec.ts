@@ -37,6 +37,7 @@ test.describe("Global Library search and filters", () => {
           next_cursor: null,
           browse_revision: "r1",
           authorization_revision: "a1",
+          geometry_revision: null,
         },
       });
     });
@@ -135,8 +136,9 @@ test.describe("Global Library search and filters", () => {
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
-    const nav = page.getByRole("navigation", { name: "Navigation", exact: true });
-    await nav.getByRole("link", { name: "Search", exact: true }).click();
+    const search = page.locator("header").getByRole("button", { name: "Search", exact: true });
+    await expect(search).toBeInViewport({ ratio: 1 });
+    await search.click();
     const input = page.locator("[data-model-search]:visible");
     await expect(input).toBeFocused();
     await input.fill("bracket");

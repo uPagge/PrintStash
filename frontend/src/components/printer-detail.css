@@ -13,6 +13,7 @@
 
 .printer-desk-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   padding: 18px 20px;
 }
@@ -38,6 +39,7 @@
 
 .printer-machine-identity {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 14px;
 }
@@ -80,126 +82,14 @@
   font-weight: 550;
 }
 
-.printer-settings-layout {
-  display: grid;
-  align-items: start;
-  gap: 16px;
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.printer-settings-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px;
-}
-
-.printer-settings-nav button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: var(--radius);
-  color: var(--muted-foreground);
-  font-size: 0.8125rem;
-  font-weight: 500;
-  text-align: left;
-}
-
-.printer-settings-nav button:hover {
-  background: var(--accent);
-  color: var(--foreground);
-}
-
-.printer-settings-nav button:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ring);
-}
-
-.printer-settings-card {
-  scroll-margin-top: 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-popover);
-  background: var(--card);
-}
-
-.printer-settings-card > header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 16px 20px;
-  border-bottom: 1px solid var(--border);
-}
-
-.printer-settings-card > .printer-settings-fields {
-  padding: 18px 20px;
-}
-
-.printer-settings-bar {
-  position: sticky;
-  bottom: 16px;
-  z-index: 10;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-popover);
-  background: var(--card);
-  box-shadow: 0 4px 16px color-mix(in srgb, var(--foreground) 10%, transparent);
-}
-
-.printer-settings-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
-  gap: 12px 18px;
-}
-
-.printer-settings-fields > :not(.printer-settings-field),
-.printer-settings-field:has(textarea) {
-  grid-column: 1 / -1;
-}
-
-@media (min-width: 1024px) {
+@container page (min-width: 1024px) {
   .printer-desk {
     grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
-  }
-
-  .printer-settings-layout {
-    grid-template-columns: 200px minmax(0, 1fr);
-  }
-
-  .printer-settings-nav {
-    position: sticky;
-    top: 16px;
-    flex-direction: column;
   }
 
   .printer-desk > * + * {
     border-top: 0;
     border-inline-start: 1px solid var(--border);
-  }
-}
-
-@media (min-width: 1280px) {
-  .printer-settings-fields {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .printer-settings-fields > label:not(.printer-settings-field) {
-    grid-column: span 1;
-  }
-}
-
-@media (max-width: 639px) {
-  .printer-settings-fields {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -260,7 +150,8 @@
   border-bottom: 1px solid var(--border);
 }
 
-.printer-workbench:is([data-layout="klipper"], [data-layout="bambu"]) .printer-workbench-column {
+.printer-workbench:is([data-layout="klipper"], [data-layout="bambu"], [data-layout="telemetry"])
+  .printer-workbench-column {
   gap: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius-popover);
@@ -268,18 +159,20 @@
   background: var(--card);
 }
 
-.printer-workbench:is([data-layout="klipper"], [data-layout="bambu"]) .printer-desk-section {
+.printer-workbench:is([data-layout="klipper"], [data-layout="bambu"], [data-layout="telemetry"])
+  .printer-desk-section {
   border: 0;
   background: transparent;
 }
 
-.printer-workbench:is([data-layout="klipper"], [data-layout="bambu"])
+.printer-workbench:is([data-layout="klipper"], [data-layout="bambu"], [data-layout="telemetry"])
   .printer-desk-section
   + .printer-desk-section {
   border-top: 1px solid var(--border);
 }
 
-.printer-workbench:is([data-layout="klipper"], [data-layout="bambu"]) .printer-desk-heading {
+.printer-workbench:is([data-layout="klipper"], [data-layout="bambu"], [data-layout="telemetry"])
+  .printer-desk-heading {
   min-height: 42px;
   background: color-mix(in srgb, var(--muted) 45%, var(--card));
 }
@@ -303,6 +196,41 @@
   text-align: end;
 }
 
+@container page (width < 64rem) {
+  .printer-workbench :is(button, a) {
+    min-width: 2.75rem;
+    max-width: 100%;
+    min-height: 2.75rem;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .printer-workbench label:has(> input[type="radio"]) {
+    min-height: 2.75rem;
+    align-items: center;
+  }
+
+  .printer-workbench input:not([type="radio"], [type="checkbox"]) {
+    min-height: 2.75rem;
+    font-size: 1rem;
+  }
+}
+
+@container page (width < 30rem) {
+  /* Keep the current reading beside its label, above the new target and its action. */
+  .printer-tuning-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.5rem;
+    padding-block: 0.5rem;
+  }
+
+  .printer-tuning-fields {
+    display: contents;
+  }
+}
+
 .printer-workbench .printer-machine-portrait {
   flex-basis: 72px;
   width: 72px;
@@ -322,13 +250,13 @@
   align-items: stretch;
 }
 
-@media (min-width: 640px) {
+@container page (min-width: 640px) {
   .printer-heater-lane {
     grid-template-columns: minmax(0, 9rem) minmax(0, 1fr);
   }
 }
 
-@media (min-width: 1024px) {
+@container page (min-width: 1024px) {
   .printer-workbench {
     grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
   }
@@ -338,7 +266,7 @@
   }
 }
 
-@media (min-width: 1440px) {
+@container page (min-width: 1440px) {
   .printer-workbench[data-layout="klipper"] {
     grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 0.67fr);
   }
@@ -350,6 +278,20 @@
 
   .printer-workbench[data-layout="overview"] {
     grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.82fr);
+  }
+}
+
+/* Telemetry: the printer's history across the top, then what its outlet
+   measured beside how that outlet is set up. A viewer without setup access
+   gets the readings at full width. */
+.printer-workbench[data-layout="telemetry"] > :first-child,
+.printer-workbench[data-layout="telemetry"] > :nth-child(2):last-child {
+  grid-column: 1 / -1;
+}
+
+@container page (min-width: 1024px) {
+  .printer-workbench[data-layout="telemetry"] {
+    grid-template-columns: minmax(0, 1.6fr) minmax(20rem, 1fr);
   }
 }
 
@@ -383,7 +325,7 @@
   font-size: 0.8125rem;
 }
 
-@media (min-width: 1024px) {
+@container page (min-width: 1024px) {
   .printer-workbench[data-layout="bambu"] {
     grid-template-columns: clamp(21rem, 28%, 27rem) minmax(0, 1fr);
   }

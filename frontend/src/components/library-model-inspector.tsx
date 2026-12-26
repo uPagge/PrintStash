@@ -1,4 +1,5 @@
 "use client";
+import { versionFiles } from "@/features/library/version-files";
 
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { flushSync } from "react-dom";
@@ -24,6 +25,8 @@ import {
 import { Button } from "@/components/ui/button";
 import type { ModelListItem } from "@/types";
 import { RevisionStatusBadge } from "@/components/revision-status-badge";
+import { preloadMeshPreview } from "@/components/stl-viewer-preload";
+import { openingMesh } from "./inspector-preview-source";
 import "./library-model-inspector.css";
 
 const InspectorContent = lazyImport(() =>
@@ -48,6 +51,7 @@ export function LibraryModelInspector({
   id,
   open,
   focusOnOpen = true,
+  coversGrid = false,
   motionLocked = false,
   summary,
   origin,
@@ -61,6 +65,7 @@ export function LibraryModelInspector({
   id: number;
   open: boolean;
   focusOnOpen?: boolean;
+  coversGrid?: boolean;
   motionLocked?: boolean;
   summary?: Pick<ModelListItem, "name">;
   origin?: LibraryEntry;
@@ -79,6 +84,7 @@ export function LibraryModelInspector({
   useUiLocale();
   const detail = useModelDetail(id);
   const title = useRef<HTMLHeadingElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   // One panel serves every Model it is pointed at: switching Models swaps its
   // contents in place, so the panel itself only moves when it opens or closes.
   const { panel, present } = useInspectorMotion(open, onMotionSettled);
@@ -88,15 +94,23 @@ export function LibraryModelInspector({
   // body after opening settles, retaining an existing body through close.
   const [bodyId, setBodyId] = useState<number | null>(null);
   if (open && !motionLocked && bodyId !== id) setBodyId(id);
+  // Start the 3D preview while the panel slides in; its body mounts only after.
+  const opening = detail.data ? openingMesh(detail.data) : null;
+  const openingId = opening?.id ?? null;
+  const openingCompact = opening?.viewer_mesh_url ?? null;
+  useEffect(() => {
+    if (open && openingId !== null) preloadMeshPreview(openingCompact);
+  }, [open, openingId, openingCompact]);
   const name = detail.data?.name ?? summary?.name;
   const loading = <InspectorLoading height={previewSize.height} />;
   const [downloading, setDownloading] = useState(false);
   const revisions = cardRevisions(detail.data);
   const recommended = revisions.find((file) => file.is_recommended) ?? revisions[0];
+  const activeFiles = detail.data
+    ? versionFiles(detail.data.files, detail.data.active_design_version_id)
+    : [];
   const downloadFile =
-    recommended ??
-    detail.data?.files.find((file) => file.file_type !== "gcode") ??
-    detail.data?.files[0];
+    recommended ?? activeFiles.find((file) => file.file_type !== "gcode") ?? activeFiles[0];
   const drag = useRef<{
     pointerId: number;
     startX: number;
@@ -116,8 +130,8 @@ export function LibraryModelInspector({
     if (scroll.current) scroll.current.scrollTop = 0;
   }, [id]);
   useEffect(() => {
-    if (open && focusOnOpen) title.current?.focus({ preventScroll: true });
-  }, [id, open, focusOnOpen]);
+    if (open && (focusOnOpen || coversGrid)) title.current?.focus({ preventScroll: true });
+  }, [id, open, focusOnOpen, coversGrid]);
   function widthHandle(edge: "panel" | "viewer") {
     if (!resize) return null;
     return (
@@ -196,7 +210,19 @@ export function LibraryModelInspector({
     >
       {widthHandle("panel")}
       <header className="library-inspector-header">
-        <h2 ref={title} tabIndex={-1} title={name}>
+        <h2
+          ref={title}
+          tabIndex={-1}
+          title={name}
+          onKeyDown={(event) => {
+            // When the grid is covered the heading is the first focus location
+            // in the workspace. Keep reverse navigation on a visible control.
+            if (coversGrid && event.key === "Tab" && event.shiftKey) {
+              event.preventDefault();
+              closeButton.current?.focus();
+            }
+          }}
+        >
           {name ? displayModelName(name) : uiText("Model details")}
         </h2>
         {recommended?.revision_status && (
@@ -253,6 +279,7 @@ export function LibraryModelInspector({
         <Button
           variant="ghost"
           size="icon-sm"
+          ref={closeButton}
           aria-label={uiText("Close details")}
           onClick={onClose}
         >

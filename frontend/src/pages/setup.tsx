@@ -33,34 +33,44 @@ import {
   authFieldInput,
   authFieldLabel,
 } from "@/components/auth-field-classes";
-import { storeLogin } from "@/lib/auth";
+import { useAuth } from "@/lib/auth-context";
 import { resetTasksForNewSetup } from "@/lib/task-center";
 import { useI18n } from "@/lib/i18n";
 import { SetupFrame, type SetupStep } from "@/components/setup-frame";
 import { PreviewAppearance } from "@/components/preview-appearance";
 import { SetupReview } from "@/components/setup-review";
 import { SetupUnavailable } from "@/components/setup-unavailable";
+import {
+  TelemetrySamplingFields,
+  TelemetryUnavailableNotice,
+} from "@/components/telemetry-sampling";
 import { setupErrorFields, setupErrorMessage, setupStorageBody } from "@/lib/setup-storage";
 import { providerFormError } from "@/lib/storage-provider-form";
 import { formatBytes } from "@/lib/format";
 import type { SetupStorageCheck } from "@/types";
-import type { PreviewAppearance as Appearance, PreviewMode } from "@/types/config";
+import type {
+  PreviewAppearance as Appearance,
+  PreviewMode,
+  SetupTelemetrySampling,
+} from "@/types/config";
 
-export interface SetupPageDeps extends SetupEntryApi {
-  storeLogin: typeof storeLogin;
-}
-const LIVE_DEPS: SetupPageDeps = {
+const LIVE_DEPS: SetupEntryApi = {
   getSetupStatus,
   getStorageProviders,
   beginSetup,
   checkSetupStorage,
   completeSetup,
-  storeLogin,
 };
 type AccountField = "username" | "password" | "confirm" | "email";
 const ACCOUNT_FIELDS = ["username", "email", "password", "confirm"] as const;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DEFAULT_APPEARANCE: Appearance = { preview_look: "sky", preview_floor_grid: true };
+const PREVIOUS_STEP = { 1: 1, 2: 1, 3: 2, 4: 3, 5: 4 } as const satisfies Record<
+  SetupStep,
+  SetupStep
+>;
+// The server's default, shown only if the status omits the deployment's own.
+const DEFAULT_TELEMETRY: SetupTelemetrySampling = { enabled: false, interval: "30s" };
 
 /** Every account rule that fails, in form order, so all of them are reported at once. */
 function invalidAccountFields(account: Record<AccountField, string>): AccountField[] {
@@ -72,15 +82,16 @@ function invalidAccountFields(account: Record<AccountField, string>): AccountFie
   });
 }
 
-export default function SetupPage({ deps = LIVE_DEPS }: { deps?: SetupPageDeps }) {
+export default function SetupPage({ deps = LIVE_DEPS }: { deps?: SetupEntryApi }) {
   const [port, setPort] = useState({ deps, generation: 0 });
   if (port.deps !== deps) setPort({ deps, generation: port.generation + 1 });
   return <SetupEntry key={port.generation} deps={deps} />;
 }
 
-function SetupEntry({ deps }: { deps: SetupPageDeps }) {
+function SetupEntry({ deps }: { deps: SetupEntryApi }) {
   useUiLocale();
   const router = useRouter();
+  const { establishVerifiedSession } = useAuth();
   const { t } = useI18n();
   const entry = useId();
   const client = useQueryClient();
@@ -96,6 +107,14 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
   const appearance = appearanceDraft ?? status?.preview_appearance ?? DEFAULT_APPEARANCE;
   const [previewModeDraft, setPreviewModeDraft] = useState<PreviewMode | null>(null);
   const previewMode = previewModeDraft ?? status?.preview_mode ?? "single";
+  const [telemetryDraft, setTelemetryDraft] = useState<SetupTelemetrySampling | null>(null);
+  const telemetry: SetupTelemetrySampling =
+    telemetryDraft ??
+    (status?.telemetry_sampling && {
+      enabled: status.telemetry_sampling.enabled,
+      interval: status.telemetry_sampling.interval,
+    }) ??
+    DEFAULT_TELEMETRY;
   const [visiblePasswords, setVisiblePasswords] = useState({ password: false, confirm: false });
   const initialStorage = useMemo(() => {
     const state = bootstrap.data;
@@ -212,6 +231,7 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
       email: account.email.trim() || undefined,
       preview_appearance: appearanceDraft ?? undefined,
       preview_mode: previewModeDraft ?? undefined,
+      telemetry_sampling: telemetryDraft ?? undefined,
     };
     command.current = true;
     setOperation("create");
@@ -229,8 +249,8 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
         return;
       }
       const result = completion.response;
-      // This verified publication intentionally starts the authenticated scope.
-      deps.storeLogin(result.access_token, {
+      // Setup creates the administrator and issues the session cookie together.
+      establishVerifiedSession({
         id: result.user_id,
         username: result.username,
         email: body.email ?? null,
@@ -285,13 +305,13 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
             type="button"
             variant="outline"
             disabled={busy}
-            onClick={() => setStep(step === 4 ? 3 : step === 3 ? 2 : 1)}
+            onClick={() => setStep(PREVIOUS_STEP[step])}
           >
             {t("setup.back")}
           </Button>
         )}
         <Button type="submit" form={formId} className="ml-auto" loading={busy}>
-          {t(step === 4 ? "setup.create" : "setup.next")}
+          {t(step === 5 ? "setup.create" : "setup.next")}
         </Button>
       </>
     );
@@ -333,6 +353,7 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
                 void checkStorage();
               }
             } else if (step === 3) setStep(4);
+            else if (step === 4) setStep(5);
             else void submit();
           }}
         >
@@ -348,18 +369,21 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
                     1: "setup.accountHeading",
                     2: "setup.files",
                     3: "setup.customizePreviews",
-                    4: "setup.summary",
+                    4: "setup.telemetry",
+                    5: "setup.summary",
                   } as const
                 )[step],
               )}
             </h1>
-            {step !== 4 && (
+            {step !== 5 && (
               <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
                 {step === 1
                   ? t("setup.accountHelp")
                   : step === 2
                     ? `${t("setup.defaultHelp")} ${t("setup.existingHelp")}`
-                    : t("setup.appearanceHelp")}
+                    : step === 3
+                      ? t("setup.appearanceHelp")
+                      : t("setup.telemetryHelp")}
               </p>
             )}
           </div>
@@ -533,6 +557,13 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
               onChange={setAppearanceDraft}
               views={{ value: previewMode, onChange: setPreviewModeDraft }}
             />
+          ) : step === 4 ? (
+            <div className="space-y-3">
+              {status.telemetry_sampling && (
+                <TelemetryUnavailableNotice sampling={status.telemetry_sampling} />
+              )}
+              <TelemetrySamplingFields value={telemetry} onChange={setTelemetryDraft} />
+            </div>
           ) : (
             <SetupReview
               username={account.username.trim()}
@@ -543,6 +574,7 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
               freeBytes={filesFree}
               appearance={appearance}
               previewMode={previewMode}
+              telemetry={telemetry}
               busy={busy}
               onEdit={setStep}
             />
@@ -552,7 +584,7 @@ function SetupEntry({ deps }: { deps: SetupPageDeps }) {
               {error}
             </p>
           )}
-          {step === 4 && busy && (
+          {step === 5 && busy && (
             <p role="status" aria-live="polite" className="text-sm text-muted-foreground">
               {t("setup.creating")}
             </p>

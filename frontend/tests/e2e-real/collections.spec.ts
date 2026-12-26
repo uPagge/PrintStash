@@ -7,6 +7,9 @@
  * in the UI rather than the API. Keyboard focus keeps each action exposed while
  * deferred tree reads move rows away from the pointer. Heading renames must keep the
  * selected branch reachable after reload and let keyboard users discard an unsaved name.
+ * A deleted collection keeps its name reserved until purged, so the Trash must
+ * bring it back to where it was. Two tabs editing one Collection must not overwrite each
+ * other: the later save is refused, and its draft stays until its author reviews it.
  */
 import { readFile } from "node:fs/promises";
 import { test, expect } from "./helpers";
@@ -43,6 +46,42 @@ test.describe("collections", () => {
 
     await page.reload();
     await expect(collection).toHaveCount(0);
+  });
+
+  test("restores a deleted collection from the Trash", async ({ page }) => {
+    const name = `e2e-trash-col-${Date.now()}`;
+    await createCollectionViaVault(page, name);
+    const sidebar = page.locator("aside");
+    const collection = sidebar.getByRole("treeitem", { name, exact: true });
+    await collection.focus();
+    await collection
+      .locator("..")
+      .getByRole("button", { name: "Delete collection", exact: true })
+      .click();
+    await sidebar.getByRole("button", { name: "Delete", exact: true }).click();
+    await expect(collection).toHaveCount(0);
+
+    await page.goto("/settings?section=trash");
+    const trash = page.getByRole("region", { name: "Deleted items" });
+    // The row holds its checkbox, its title and its actions; the title is two levels down.
+    const row = trash.getByText(name, { exact: true }).locator("../..");
+    await expect(
+      row.getByRole("checkbox", { name: `Select deleted collection ${name}` }),
+    ).toBeVisible();
+    await expect(row.getByText(/Collection · At the library root/)).toBeVisible();
+    const restored = page.waitForResponse(
+      (response) =>
+        /\/api\/v1\/collections\/\d+\/restore$/.test(new URL(response.url()).pathname) &&
+        response.request().method() === "POST",
+    );
+    await row.getByRole("button", { name: "Restore", exact: true }).click();
+    expect((await restored).status()).toBe(204);
+    await expect(trash.getByText(name, { exact: true })).toHaveCount(0);
+
+    await page.goto("/");
+    await expect(collection).toBeVisible();
+    await page.reload();
+    await expect(collection).toBeVisible();
   });
 
   test("quick-renames a populated nested collection from its heading", async ({ page }) => {
@@ -239,6 +278,85 @@ test.describe("collections", () => {
       .click();
     await page.getByRole("button", { name: "Delete forever", exact: true }).click();
     await expect(page.getByText(model, { exact: true })).toHaveCount(0);
+  });
+
+  test("keeps a description draft refused after another tab saved first", async ({
+    page,
+    context,
+  }, info) => {
+    const name = `e2e-description-conflict-${Date.now()}`;
+    const created = await page.request.post("/api/v1/collections", { data: { name } });
+    expect(created.ok()).toBeTruthy();
+    const { id, path } = await created.json();
+    const other = await context.newPage();
+    try {
+      for (const tab of [page, other]) {
+        await tab.goto(`/?c=${path}&cid=${id}`);
+        await tab.getByRole("button", { name: "Add a description" }).click();
+      }
+      await page.getByRole("textbox", { name: "Description" }).fill("First writer notes");
+      await other.getByRole("textbox", { name: "Description" }).fill("Retained local draft");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.getByText("First writer notes", { exact: true })).toBeVisible();
+
+      await other.getByRole("button", { name: "Save", exact: true }).click();
+      await other.getByRole("button", { name: "Review latest version" }).click();
+
+      const latest = other.getByRole("region", { name: "Latest saved version" });
+      await expect(latest.getByText("First writer notes", { exact: true })).toBeVisible();
+      await expect(other.getByRole("textbox", { name: "Description" })).toHaveValue(
+        "Retained local draft",
+      );
+      const refused = await page.request.get(`/api/v1/collections/${id}/readme`);
+      expect(await refused.json()).toMatchObject({ readme: "First writer notes" });
+      await other.screenshot({ path: info.outputPath("collection-description-conflict.png") });
+
+      await latest.getByRole("button", { name: "Save my draft against this version" }).click();
+      await expect(other.getByRole("textbox", { name: "Description" })).toHaveCount(0);
+      await expect(other.getByText("Retained local draft", { exact: true })).toBeVisible();
+      const saved = await page.request.get(`/api/v1/collections/${id}/readme`);
+      expect(await saved.json()).toMatchObject({ readme: "Retained local draft" });
+    } finally {
+      await other.close();
+      expect((await page.request.delete(`/api/v1/collections/${id}`)).ok()).toBeTruthy();
+    }
+  });
+
+  test("keeps a typed name refused after another tab renamed the folder", async ({
+    page,
+    context,
+  }) => {
+    const name = `e2e-name-conflict-${Date.now()}`;
+    const created = await page.request.post("/api/v1/collections", { data: { name } });
+    expect(created.ok()).toBeTruthy();
+    const { id, path } = await created.json();
+    const other = await context.newPage();
+    try {
+      for (const tab of [page, other]) {
+        await tab.goto(`/?c=${path}&cid=${id}`);
+        await tab.getByRole("heading", { name, exact: true }).dblclick();
+      }
+      const draft = other.getByRole("textbox", { name: "Collection name", exact: true });
+      await draft.fill(`${name}-mine`);
+      const first = page.getByRole("textbox", { name: "Collection name", exact: true });
+      await first.fill(`${name}-theirs`);
+      await first.press("Enter");
+      await expect(
+        page.getByRole("heading", { name: `${name}-theirs`, exact: true }),
+      ).toBeVisible();
+
+      await draft.press("Enter");
+      await other.getByRole("button", { name: "Review latest version" }).click();
+
+      const latest = other.getByRole("region", { name: "Latest saved version" });
+      await expect(latest.getByText(`${name}-theirs`, { exact: true })).toBeVisible();
+      await expect(draft).toHaveValue(`${name}-mine`);
+      await latest.getByRole("button", { name: "Save my draft against this version" }).click();
+      await expect(other.getByRole("heading", { name: `${name}-mine`, exact: true })).toBeVisible();
+    } finally {
+      await other.close();
+      expect((await page.request.delete(`/api/v1/collections/${id}`)).ok()).toBeTruthy();
+    }
   });
 
   test("deletes an emptied parent collection after its child", async ({ page }) => {

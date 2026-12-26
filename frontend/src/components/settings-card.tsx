@@ -34,9 +34,10 @@ export function SettingsCard({
   tone?: "default" | "danger";
 }) {
   useUiLocale();
+  const generatedId = React.useId();
   return (
     <section
-      id={id}
+      id={id ?? `settings-group-${generatedId}`}
       role="group"
       aria-label={title}
       className={cn("settings-card scroll-mt-4", className)}
@@ -116,7 +117,7 @@ export function SettingsNotice({
     <div
       role={role}
       className={cn(
-        "flex items-start gap-2.5 rounded-lg border border-border bg-card p-3",
+        "flex flex-wrap items-start gap-2.5 rounded-lg border border-border bg-card p-3",
         className,
       )}
     >
@@ -131,7 +132,7 @@ export function SettingsNotice({
               : "text-muted-foreground",
         )}
       />
-      <div className="min-w-0 flex-1 space-y-1 text-xs leading-relaxed text-muted-foreground">
+      <div className="min-w-0 flex-1 basis-40 space-y-1 text-xs leading-relaxed text-muted-foreground">
         {title && (
           <p
             className={cn(
@@ -149,12 +150,12 @@ export function SettingsNotice({
   );
 }
 
-/** Aligned status text: monochrome, a warning dot or red text for failures. */
+/** Aligned status text: the dot says live, waiting or wrong; only a failure colours the text. */
 export function SettingsStatus({
   tone,
   children,
 }: {
-  tone?: "warning" | "danger";
+  tone?: "success" | "waiting" | "warning" | "danger";
   children: React.ReactNode;
 }) {
   return (
@@ -204,7 +205,11 @@ export function SettingsGroupHead({
         <Heading id={id} className="text-sm font-semibold text-foreground">
           {title}
         </Heading>
-        {description && <p className="mt-0.5 text-sm text-muted-foreground">{description}</p>}
+        {description && (
+          <p className="mt-0.5 text-sm text-muted-foreground [&:lang(ja)]:leading-relaxed">
+            {description}
+          </p>
+        )}
       </div>
       {action && (
         <div
@@ -317,6 +322,7 @@ export function SettingsSegmented<T extends string>({
   options,
   onChange,
   disabled = false,
+  fill = false,
 }: {
   label: string;
   /** Undefined while the saved value is still loading: no option is selected. */
@@ -324,12 +330,16 @@ export function SettingsSegmented<T extends string>({
   options: readonly { value: T; label: string }[];
   onChange: (value: T) => void;
   disabled?: boolean;
+  fill?: boolean;
 }) {
   return (
     <div
       role="radiogroup"
       aria-label={label}
-      className="settings-segmented inline-flex max-w-full flex-wrap gap-0.5 rounded-md border border-border bg-card p-0.5"
+      className={cn(
+        "settings-segmented max-w-full flex-wrap gap-0.5 rounded-md border border-border bg-card p-0.5",
+        fill ? "flex" : "inline-flex",
+      )}
     >
       {options.map((option) => {
         const selected = option.value === value;
@@ -346,6 +356,7 @@ export function SettingsSegmented<T extends string>({
               selected
                 ? "bg-accent text-accent-foreground"
                 : "text-muted-foreground hover:text-foreground",
+              fill && "flex-1",
             )}
           >
             {option.label}

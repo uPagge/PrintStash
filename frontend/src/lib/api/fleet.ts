@@ -1,3 +1,4 @@
+import type { WorkshopFleet } from "@/types/fleet-overview";
 import {
   getJson,
   requestApi,
@@ -17,10 +18,20 @@ import type {
   BatchCreate,
   CompatibilityRead,
   PrintBatchRead,
+  PrintJobSpoolsRead,
+  FleetSpoolLevels,
 } from "@/types";
+
+export function getFleetOverview(options: GetJsonOptions): Promise<WorkshopFleet> {
+  return getJson<WorkshopFleet>("/api/v1/fleet/overview", options);
+}
 
 export function getFleetSummary(options: GetJsonOptions = {}): Promise<FleetSummary> {
   return getJson<FleetSummary>("/api/v1/fleet/summary", options);
+}
+
+export function getFleetSpoolLevels(options: GetJsonOptions = {}): Promise<FleetSpoolLevels> {
+  return getJson<FleetSpoolLevels>("/api/v1/fleet/spool-levels", options);
 }
 
 export function listFleetQueue(
@@ -35,22 +46,45 @@ export function listFleetQueue(
   return getJson<PrintJobRead[]>(`/api/v1/fleet/queue?${params}`, options);
 }
 
-export function enqueueFleetJob(payload: QueueJobCreate): Promise<PrintJobRead> {
-  return sendJson<PrintJobRead>("/api/v1/fleet/queue", "POST", payload);
+export function getFocusedFleetJob(
+  jobId: number,
+  options: GetJsonOptions,
+): Promise<PrintJobRead[]> {
+  return getJson<PrintJobRead[]>(`/api/v1/fleet/queue?focus_job_id=${jobId}`, options);
+}
+
+/** The planned and printer-reported spools of one attempt, to repeat it from. */
+export function getPrintJobSpools(
+  jobId: number,
+  options: GetJsonOptions = {},
+): Promise<PrintJobSpoolsRead> {
+  return getJson<PrintJobSpoolsRead>(`/api/v1/fleet/queue/${jobId}/spools`, options);
+}
+
+/** Repeating a command with the same `key` returns the job it already queued. */
+export function enqueueFleetJob(payload: QueueJobCreate, key: string): Promise<PrintJobRead> {
+  return sendJson<PrintJobRead>("/api/v1/fleet/queue", "POST", payload, {
+    "Idempotency-Key": key,
+  });
 }
 
 export function checkFleetCompatibility(
   fileId: number,
   printerIds: number[],
+  plateIndex?: number,
 ): Promise<CompatibilityRead> {
   return sendJson<CompatibilityRead>("/api/v1/fleet/compatibility", "POST", {
     file_id: fileId,
     printer_ids: printerIds,
+    plate_index: plateIndex,
   });
 }
 
-export function createFleetBatch(payload: BatchCreate): Promise<PrintBatchRead> {
-  return sendJson<PrintBatchRead>("/api/v1/fleet/batches", "POST", payload);
+/** Repeating a command with the same `key` returns the batch it already queued. */
+export function createFleetBatch(payload: BatchCreate, key: string): Promise<PrintBatchRead> {
+  return sendJson<PrintBatchRead>("/api/v1/fleet/batches", "POST", payload, {
+    "Idempotency-Key": key,
+  });
 }
 
 export function decideFleetOperatorGate(
@@ -77,6 +111,15 @@ export function resolveFleetJob(
   resolution: "cancelled" | "failed",
 ): Promise<PrintJobRead> {
   return sendJson<PrintJobRead>(`/api/v1/fleet/queue/${id}/resolve`, "POST", { resolution });
+}
+
+export function resolveDispatchOutcome(
+  id: number,
+  resolution: "printed" | "did_not_print",
+): Promise<PrintJobRead> {
+  return sendJson<PrintJobRead>(`/api/v1/fleet/queue/${id}/resolve-dispatch`, "POST", {
+    resolution,
+  });
 }
 
 export function updatePrinterRouting(id: number, payload: PrinterRoutingUpdate) {

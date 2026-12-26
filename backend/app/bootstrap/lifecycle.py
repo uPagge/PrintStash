@@ -1,11 +1,4 @@
-"""Process lifecycle: prepare state, then serve (the API) or execute (a worker).
-
-``prepare_process`` is everything a process needs before it may touch the
-vault, and it is shared by the API lifespan and the worker entrypoint. What
-only the API does is serve HTTP and supervise live connections (the printer
-hub, the library watcher). Background work is composed in ``bootstrap.work``
-and is the same in every process; nothing here starts a loop.
-"""
+"""Compose every HTTP process from the same durable vault and Job catalog."""
 
 from __future__ import annotations
 
@@ -13,7 +6,8 @@ import asyncio
 import gc
 import json
 import sqlite3
-from contextlib import asynccontextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -24,8 +18,15 @@ from sqlalchemy.engine.url import make_url
 from app.core.config import ProcessRole, settings
 from app.core.logging import get_logger
 from app.core.metrics import app_info as _app_info
-from app.core.topology import acquire_process_lock, release_process_lock
+from app.core.topology import (
+    acquire_process_lock,
+    first_start,
+    release_process_lock,
+    serialized_startup,
+    shared_runtime,
+)
 from app.db.session import get_session_factory, init_db
+from app.db.setup_state import is_configured
 from app.modules.administration.audit import (
     install_audit_listeners,
 )
@@ -33,14 +34,10 @@ from app.modules.administration.runtime_config import (
     apply_environment_storage_provider,
     apply_overlay,
     ensure_jwt_secret,
-    is_configured,
 )
 from app.modules.backups.backup.recovery import inspect_restore_recovery
 from app.modules.printing.printer_hub import PrinterHub
-from app.modules.printing.printer_provider import (
-    build_provider_registry,
-    get_provider_client,
-)
+from app.modules.printing.printer_provider import build_provider_registry
 from app.modules.sources.library_watcher import LibraryWatcher
 from app.modules.storage.storage_backend.contracts import (
     StorageBackend,
@@ -169,7 +166,7 @@ def _compose_storage_backend(
     storage_backend.report_capability_warnings()
     bound = bind_backend(storage_backend)
     if recover_publications and storage_backend.backend_name != "unavailable":
-        from app.modules.ingestion.inbox import reconcile_storage_publications
+        from app.modules.ingestion.inbox.recovery import reconcile_storage_publications
 
         recovered = reconcile_storage_publications()
         if recovered:
@@ -184,7 +181,7 @@ def _prepare_storage_for_startup(
     backend = _compose_storage_backend(
         recover_publications=recover_publications, recovery_only=recovery_only
     )
-    from app.modules.ingestion.inbox import reconcile_interrupted_items
+    from app.modules.ingestion.inbox.recovery import reconcile_interrupted_items
 
     if recover_publications and backend.backend_name != "unavailable":
         interrupted_imports = reconcile_interrupted_items()
@@ -219,24 +216,22 @@ class PreparedProcess:
     backend: StorageBackend
     configured: bool
     restore_maintenance: bool
+    refresh: Callable[[], None] | None = None
 
 
 def prepare_process(*, owner: bool) -> PreparedProcess:
     """Bring this process to the point where it may touch the vault.
 
-    ``owner`` is the process that holds the vault's single API lock. Only the
-    owner migrates the schema and runs startup repairs (identity, legacy
-    roots, the JWT secret) and publication recovery; a worker binds the same
-    configuration and storage without mutating any of it, so two processes
-    never race on a repair.
+    Only the first startup repairs interrupted operations. Joining processes
+    bind the same persisted configuration without interrupting live work.
     """
-    from app.modules.storage.migration_journal import inspect_before_writes
     from app.modules.storage.storage_paths import validate_runtime_storage_paths
+    from app.runtime.maintenance import inspect_migration_recovery
 
     # Inspect the filesystem journal before opening or migrating the database.
     # A crash marker is the recovery authority; startup must not run normal
     # schema/identity/storage repairs before deciding whether it is present.
-    migration_maintenance = inspect_before_writes() if owner else False
+    migration_maintenance = inspect_migration_recovery() if owner else False
     restore_maintenance = (
         inspect_restore_recovery() or migration_maintenance if owner else False
     )
@@ -265,8 +260,10 @@ def prepare_process(*, owner: bool) -> PreparedProcess:
             validate_runtime_storage_paths()
             # Must run after apply_overlay: that call clears the overlay dict.
             ensure_jwt_secret(session)
+        elif not owner:
+            ensure_jwt_secret(session, allow_create=False)
         configured = is_configured(session)
-    if not restore_maintenance and not configured:
+    if owner and not restore_maintenance and not configured:
         # Its own session: first ownership opens a write-locking transaction,
         # which must not start inside the repairs above.
         from app.modules.administration.setup_bootstrap import (
@@ -329,7 +326,23 @@ def prepare_process(*, owner: bool) -> PreparedProcess:
     from app.modules.storage.vault_migration import record_first_destination_write
     from app.runtime.maintenance import observe_mutations
 
-    observe_mutations(record_first_destination_write)
+    refresh = None
+    if shared_runtime():
+        from app.bootstrap.vault_settings import VaultSettings
+
+        bindings = VaultSettings(
+            partial(_compose_storage_backend, recover_publications=False)
+        )
+        refresh = bindings.refresh
+
+    def before_write(foreground: bool) -> None:
+        # HTTP admission refreshes once before routing. Background operations
+        # enter independently and must resolve the same durable revision.
+        if not foreground and refresh is not None:
+            refresh()
+        record_first_destination_write()
+
+    observe_mutations(before_write)
     if restore_maintenance:
         from app.runtime.maintenance import hold_restore_maintenance
 
@@ -356,6 +369,7 @@ def prepare_process(*, owner: bool) -> PreparedProcess:
         backend=backend,
         configured=configured,
         restore_maintenance=restore_maintenance,
+        refresh=refresh,
     )
 
 
@@ -425,19 +439,23 @@ def restore_search(previous: SearchBindings) -> None:
     bind_content_projection(projection)  # type: ignore[arg-type]
 
 
-def _start_work(prepared: PreparedProcess, *, publisher) -> None:
+def _start_work(prepared: PreparedProcess, *, publisher, on_heartbeat=None) -> None:
     """Start background work unless an interrupted restore still governs.
 
     Held work starts when recovery resolves that restore (``release_held``).
     """
     from app.bootstrap.work import hold, start
 
-    # Only the lifespan runs this, after it took the vault's API lock.
+    # Shared processes use executor heartbeats to distinguish crash from join.
     if prepared.restore_maintenance:
         logger.warning("background work held: restore maintenance is active")
-        hold(publisher=publisher, sole_api=True)
+        hold(
+            publisher=publisher,
+            sole_api=not shared_runtime(),
+            on_heartbeat=on_heartbeat,
+        )
         return
-    start(publisher=publisher, sole_api=True)
+    start(publisher=publisher, sole_api=not shared_runtime(), on_heartbeat=on_heartbeat)
 
 
 @asynccontextmanager
@@ -455,33 +473,56 @@ async def lifespan(app: FastAPI):
     # public schema also resolves those graphs before traffic is admitted,
     # instead of blocking concurrent first requests on the HTTP event loop.
     await asyncio.to_thread(app.openapi)
-    process_lock = acquire_process_lock()
-    app.state.process_lock = process_lock
+    with ExitStack() as lifetime:
+        with serialized_startup():
+            process_lock = acquire_process_lock()
+            lifetime.callback(release_process_lock, process_lock)
+            prepared = prepare_process(owner=first_start(process_lock))
+        async with _serve(app, prepared):
+            yield
+
+
+def _close_analytics() -> None:
+    from app.modules.analytics.configuration import configured_analytics
+
+    if configured_analytics() is None:
+        return
+    from app.modules.analytics.duckdb_projection import close_analytics_database
+
+    close_analytics_database()
+
+
+@asynccontextmanager
+async def _serve(app: FastAPI, prepared: PreparedProcess):
     logger.info("starting %s v%s", settings.app_name, settings.app_version)
     _app_info.info({"version": settings.app_version, "name": settings.app_name})
-    prepared = prepare_process(owner=True)
+    app.state.refresh_vault = prepared.refresh
     previous_search = bind_search()
     printer_provider_registry = build_provider_registry()
     app.state.printer_provider_registry = printer_provider_registry
-    provider_builder = partial(get_provider_client, registry=printer_provider_registry)
     from app.modules.printing.jobs import bind_provider_builder
     from app.runtime.realtime import build_event_bus
 
-    bind_provider_builder(provider_builder)
+    bind_provider_builder(printer_provider_registry)
     bus = build_event_bus()
     app.state.event_bus = bus
     await bus.start()
     hub = PrinterHub(
         bus,
         session_factory=get_session_factory(),
-        provider_builder=provider_builder,
+        provider_builder=printer_provider_registry,
     )
     app.state.printer_hub = hub
     watcher = LibraryWatcher()
     app.state.library_watcher = watcher
     # Off the event loop: the engine refuses to register its queues from a
     # running loop, and the startup reconcile is blocking database work.
-    await asyncio.to_thread(_start_work, prepared, publisher=bus)
+    await asyncio.to_thread(
+        _start_work,
+        prepared,
+        publisher=bus,
+        on_heartbeat=hub.refresh_subscriptions if shared_runtime() else None,
+    )
     warmup = start_model_warmup()
     await hub.start_all()
     # Real-time folder watching is best-effort: never let it block startup.
@@ -493,21 +534,22 @@ async def lifespan(app: FastAPI):
     # Otherwise an early request can trigger the first full collection of that
     # large graph. Automatic collection and its thresholds stay unchanged.
     await asyncio.to_thread(gc.collect)
-    yield
-    from app.bootstrap.work import stop as stop_work
-    from app.modules.storage.materializer_runtime import bind_materializer
-
-    restore_search(previous_search)
-    bind_materializer(None)
-    logger.info("shutting down printer hub")
-    await watcher.stop_all()
-    await hub.stop_all()
-    if warmup is not None:
-        await asyncio.to_thread(warmup.stop)
-    await asyncio.to_thread(stop_work)
-    await bus.stop()
     try:
-        await _close_outbound_clients()
+        yield
     finally:
-        release_process_lock(process_lock)
-    logger.info("shutting down")
+        app.state.refresh_vault = None
+        from app.bootstrap.work import stop as stop_work
+        from app.modules.storage.materializer_runtime import bind_materializer
+
+        restore_search(previous_search)
+        bind_materializer(None)
+        logger.info("shutting down printer hub")
+        await watcher.stop_all()
+        await hub.stop_all()
+        if warmup is not None:
+            await asyncio.to_thread(warmup.stop)
+        await asyncio.to_thread(stop_work)
+        await asyncio.to_thread(_close_analytics)
+        await bus.stop()
+        await _close_outbound_clients()
+        logger.info("shutting down")

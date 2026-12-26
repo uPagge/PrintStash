@@ -33,7 +33,7 @@ from tests.containers import (
     s3_endpoint,
     shutdown_containers,
 )
-from tests.paths import FIXTURES_DIR
+from tests.paths import BACKEND_DIR, FIXTURES_DIR
 
 IMAGE = ""
 VARIANT = ""
@@ -130,18 +130,51 @@ def _entrypoint_layout() -> Iterator[Path]:
             )
 
 
-def _source_metadata(
-    root: Path,
-) -> tuple[tuple[int, int, int], tuple[int, int, int], bytes]:
-    library = root / "library"
-    artifact = library / "part.stl"
-    directory_stat = library.stat()
-    artifact_stat = artifact.stat()
-    return (
-        (directory_stat.st_uid, directory_stat.st_gid, directory_stat.st_ctime_ns),
-        (artifact_stat.st_uid, artifact_stat.st_gid, artifact_stat.st_ctime_ns),
-        artifact.read_bytes(),
+OBSERVE = """
+import json, sys
+from pathlib import Path
+
+def state(path):
+    info = path.stat()
+    content = path.read_bytes().hex() if path.is_file() else None
+    return [info.st_uid, info.st_gid, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, content]
+
+print(json.dumps({name: state(Path("/observed", name)) for name in sys.argv[1:]}))
+"""
+
+
+def _observe(root: Path, *names: str) -> dict[str, list[int | str | None]]:
+    """Ownership, times and bytes, read as root.
+
+    The entrypoint closes the data roots to every other identity, so the user
+    running this test can no longer read them from the host.
+    """
+    result = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--mount",
+            f"type=bind,src={root},dst=/observed,readonly",
+            "--entrypoint",
+            "/app/.venv/bin/python",
+            IMAGE,
+            "-c",
+            OBSERVE,
+            *names,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
     )
+    return json.loads(result.stdout)
+
+
+def _source_metadata(root: Path) -> dict[str, list[int | str | None]]:
+    return _observe(root, "library", "library/part.stl")
 
 
 def _tree_state(root: Path) -> dict[str, tuple[int, int, int]]:
@@ -308,12 +341,12 @@ class TestRuntimeImageEntrypoint(unittest.TestCase):
             mounts = ["--mount", f"type=bind,src={root},dst=/data"]
             first = self._run(mounts)
             self.assertEqual(first.returncode, 0, first.stderr)
-            before = artifact.stat()
+            before = _observe(root, "files/part.stl")
 
             second = self._run(mounts)
 
             self.assertEqual(second.returncode, 0, second.stderr)
-            self.assertEqual(artifact.stat(), before)
+            self.assertEqual(_observe(root, "files/part.stl"), before)
 
     def test_a_read_only_managed_root_stops_before_migration(self) -> None:
         with _entrypoint_layout() as root:
@@ -329,6 +362,66 @@ class TestRuntimeImageEntrypoint(unittest.TestCase):
             self.assertIn("Read-only file system", result.stderr)
             self.assertNotIn("migrate:", result.stderr)
             self.assertEqual(result.stdout, "")
+
+
+class TestRuntimeImageSQLite(unittest.TestCase):
+    """The shipped interpreter loads the pinned SQLite, not Debian's.
+
+    Debian trixie's 3.46.1 carries the WAL-reset corruption race fixed in
+    3.51.3; see tests/repo/test_sqlite_image.py for the build contract.
+    """
+
+    def test_loads_the_pinned_sqlite_with_debians_behaviour(self) -> None:
+        probe = """
+import json, sqlite3, tempfile
+from pathlib import Path
+database = Path(tempfile.mkdtemp()) / "probe.sqlite"
+connection = sqlite3.connect(database)
+journal = connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+connection.execute("CREATE VIRTUAL TABLE terms USING fts5(body)")
+connection.execute("INSERT INTO terms VALUES ('benchy hull')")
+print(json.dumps({
+    "version": sqlite3.sqlite_version,
+    "journal": journal,
+    "fts5": connection.execute(
+        "SELECT count(*) FROM terms WHERE terms MATCH 'benchy'"
+    ).fetchone()[0],
+    "recursive_triggers": connection.execute("PRAGMA recursive_triggers").fetchone()[0],
+    "secure_delete": connection.execute("PRAGMA secure_delete").fetchone()[0],
+}))
+"""
+        result = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--entrypoint",
+                "/app/.venv/bin/python",
+                IMAGE,
+                "-",
+            ],
+            input=probe,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=True,
+        )
+        report = json.loads(result.stdout.splitlines()[-1])
+
+        self.assertEqual(report["version"], _dockerfile_sqlite_version())
+        self.assertEqual(report["journal"], "wal")
+        self.assertEqual(report["fts5"], 1)
+        self.assertEqual(report["recursive_triggers"], 0)
+        self.assertEqual(report["secure_delete"], 1)
+
+
+def _dockerfile_sqlite_version() -> str:
+    dockerfile = (BACKEND_DIR / "Dockerfile").read_text()
+    for line in dockerfile.splitlines():
+        if line.startswith("ARG SQLITE_VERSION="):
+            return line.split("=", 1)[1]
+    raise AssertionError("Dockerfile does not pin ARG SQLITE_VERSION")
 
 
 class TestFullImageTransports(unittest.TestCase):
@@ -488,6 +581,67 @@ class TestRuntimeImageAnalytics(unittest.TestCase):
                 ]
             )
             self.assertEqual(modules.exit_code, 0, modules.output)
+
+    def test_carries_a_baseline_duckdb_build_on_amd64(self) -> None:
+        """DuckDB's x86-64 wheel needs x86-64-v3; older CPUs get this (#769).
+
+        The build stage already ran this build on an emulated baseline CPU;
+        here the shipped copy must be the venv's release and answer queries.
+        """
+        probe = """
+import json, os, subprocess, sys
+root = "/opt/duckdb/baseline"
+def version(extra):
+    env = dict(os.environ, **extra)
+    return subprocess.run(
+        [sys.executable, "-c",
+         "import duckdb; print(duckdb.__file__); print(duckdb.__version__); "
+         "print(duckdb.sql('SELECT sum(i) FROM range(1000) t(i)').fetchall()[0][0])"],
+        env=env, capture_output=True, text=True, check=True,
+    ).stdout.split()
+print(json.dumps({
+    "machine": os.uname().machine,
+    "baseline": sorted(os.listdir(root)),
+    "venv": version({}),
+    "selected": subprocess.run(
+        [sys.executable, "-m", "app.modules.analytics.duckdb_build"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip(),
+    **({"built": version({"PYTHONPATH": root})}
+       if os.path.exists(root + "/PRINTSTASH_DUCKDB_BASELINE") else {}),
+}))
+"""
+        result = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--entrypoint",
+                "/app/.venv/bin/python",
+                IMAGE,
+                "-",
+            ],
+            input=probe,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=True,
+        )
+        report = json.loads(result.stdout.splitlines()[-1])
+
+        # CI hosts run x86-64-v3, so the venv's wheel stays selected.
+        self.assertEqual(report["selected"], "")
+        if report["machine"] != "x86_64":
+            self.assertEqual(report["baseline"], [])
+            return
+        self.assertIn("PRINTSTASH_DUCKDB_BASELINE", report["baseline"])
+        built_file, built_version, built_sum = report["built"]
+        venv_file, venv_version, venv_sum = report["venv"]
+        self.assertTrue(built_file.startswith("/opt/duckdb/baseline/"), built_file)
+        self.assertTrue(venv_file.startswith("/app/.venv/"), venv_file)
+        self.assertEqual(built_version, venv_version)
+        self.assertEqual(built_sum, venv_sum)
 
 
 class TestRuntimeImageLibrarySource(unittest.TestCase):
@@ -741,6 +895,12 @@ class TestRuntimeImageBackup(unittest.TestCase):
             params={"source_ref": meta["source_ref"]},
         )
         self.assertEqual(restored.status_code, 200, restored.text)
+        signed_in = api.post(
+            "/api/v1/auth/login",
+            json={"username": "image-owner", "password": "ImageContractPassword123"},
+        )
+        self.assertEqual(signed_in.status_code, 200, signed_in.text)
+        api.headers["Authorization"] = f"Bearer {signed_in.json()['access_token']}"
         downloaded = api.get(f"/api/v1/files/{file_id}/download")
         self.assertEqual(downloaded.status_code, 200, downloaded.text)
         self.assertEqual(downloaded.content, payload)
@@ -764,6 +924,7 @@ def main() -> int:
     IMAGE, VARIANT = arguments.image, arguments.variant
     classes = (
         TestRuntimeImageEntrypoint,
+        TestRuntimeImageSQLite,
         TestRuntimeImageAnalytics,
         TestRuntimeImageLibrarySource,
         *(

@@ -1,5 +1,81 @@
 # PrintStash Upgrade Guide
 
+## Unreleased storage indexes and printer telemetry
+
+Verify a backup and stop all API and worker processes before upgrading them
+together. Migration `42223f5020db` replaces secondary indexes on storage
+ownership records and deletion requests. It keeps existing receipts and
+uniqueness constraints. Allow time for the index build. SQLite writers
+can wait, and PostgreSQL can block reads and writes to the affected tables.
+
+New telemetry Jobs carry the sampling interval in their subject. Older
+workers cannot read that format. On restart, PrintStash reuses a reading
+already committed to DuckDB. If an older Job has no saved reading and its
+original interval is unknown, the gap remains in the history.
+
+See [ZIP import progress and temporary space](docs/deployment.md#zip-import-progress-and-temporary-space)
+for the current limits on unpacking selected files.
+
+## Unreleased Spoolman changes
+
+Stop the old API and workers before upgrading them together. The upgrade adds
+consumption records for new print attempts. Existing prints are never charged
+retroactively. Write-back remains optional and the old **Write back anyway**
+override no longer authorizes a deduction. Older clients may still send
+`write_force`. The server ignores it and reports it as false.
+
+Spool numbers belong to one Spoolman installation. A job already in the
+queue can still print after the upgrade, but a legacy selection cannot
+authorize a new automatic deduction. Check **Settings → Spoolman** for
+consumption to review. Update API clients to send the inventory reference
+with new selections as described in the linked guide.
+
+Check tracking for each Moonraker printer before relying on automatic
+deductions. If an earlier version may have counted a print twice, compare the
+original print and inventory records before changing any balance.
+See [Spoolman consumption](docs/provider-support.md#spoolman-consumption).
+
+## 0.17.1 notes
+
+Before installing 0.17.1, check [GitHub Releases](https://github.com/xiao-villamor/PrintStash/releases)
+for the published release. See the [changelog](CHANGELOG.md#0171) for the full scope.
+
+- Verify a backup as for any upgrade, and keep the previous image.
+- Stop all API and worker processes before changing the image, then restart
+  them together on the same version.
+- 0.17.1 adds no application database migration and no new setting. For
+  rollback from 0.17.1 to 0.17.0, restart the 0.17.0 image.
+- The browser extension is installed separately from the server. Update it to
+  get its fixes.
+- Upgrading from 0.16.0 or earlier also applies the [0.17.0 notes](#0170-notes).
+
+## 0.17.0 notes
+
+Before installing 0.17.0, check [GitHub Releases](https://github.com/xiao-villamor/PrintStash/releases)
+for the published release. See the [changelog](CHANGELOG.md#0170) for the full scope.
+
+- Verify a backup of the application database, managed files, configuration, and
+  secrets. Back up files indexed from Library sources separately and keep the
+  previous image.
+- Stop all API and worker processes before changing the image, then restart
+  them together on the same version.
+- Startup applies application database migrations for the Statistics catalog,
+  print failure categories, printer telemetry settings and Library source
+  options. On SQLite, an installation upgraded to 0.16.0 also gets back the
+  database triggers that release lost. With the DuckDB analytics database,
+  which the default Compose file configures, Statistics builds its catalog
+  from print history in the background after the upgrade.
+- Library sources enrolled by an earlier release keep write-back on. Sources
+  added from 0.17.0 are read-only unless write-back is turned on in Settings.
+- Printer telemetry samples every 30 seconds by default. See
+  [Printer telemetry interval](#printer-telemetry-interval) to keep 5 seconds.
+- 0.17.0 is the first release under the Elastic License 2.0. Earlier releases
+  keep the GNU AGPL-3.0 they were published under.
+- For rollback, stop every process and restore the pre-upgrade backup before
+  restarting the 0.16.0 image.
+
+For an upgrade to the previous release, use the [0.16.0 notes](#0160-notes).
+
 ## Switching from ClickHouse to DuckDB
 
 This applies to installations that ran a development build with ClickHouse
@@ -41,6 +117,16 @@ DuckDB URL present, those roles report `unsupported_topology` and continue
 running the transactional vault. Keep any telemetry-bearing backup for restore
 on a unified deployment, since restoring it requires a DuckDB destination.
 
+## Printer telemetry interval
+
+From 0.17.0, PrintStash samples printer telemetry every 30 seconds instead of
+every 5 seconds. Earlier readings keep their 5-second coverage, and charts and
+thermal summaries mix both intervals correctly. To keep sampling every 5
+seconds, choose it under **Settings → Maintenance → Printer telemetry
+sampling**, or set `VAULT_ANALYTICS_TELEMETRY_INTERVAL=5s`. A choice saved in
+Settings wins over the environment. The DuckDB telemetry tables gain a
+`cadence_seconds` column at startup; no rebuild is needed.
+
 ## 0.16.0 notes
 
 Before installing 0.16.0, check [GitHub Releases](https://github.com/xiao-villamor/PrintStash/releases)
@@ -61,12 +147,13 @@ For an upgrade to the previous release, use the [0.15.1 notes](#0151-notes).
 
 ### Intermittent DBOS error on restart
 
-After upgrading a SQLite installation from 0.14.0 to 0.16.0, a restart can log
-`reconciler nudge failed` with `KeyError: <LaneName.RECONCILE: 'reconcile'>`
-while DBOS is starting. The server can finish starting after this error.
-Check `/api/v1/health`, then confirm that pending work progresses in Tasks.
-If the server stays unhealthy or work stalls, keep the full startup log when
-reporting the issue.
+Up to 0.16.0, any restart with background work pending can log
+`reconciler nudge failed` with `KeyError: <LaneName.RECONCILE: 'reconcile'>` (or
+another lane) while DBOS is starting. It is not limited to an upgrade from 0.14.0.
+The server finishes starting after this error and the work resumes. Check
+`/api/v1/health`, then confirm that pending work progresses in Tasks. If the
+server stays unhealthy or work stalls, keep the full startup log when reporting
+the issue. From 0.17.0, startup waits for the lanes to be registered instead.
 
 ## Upgrading with legacy background jobs
 
@@ -141,9 +228,9 @@ also requires the [0.14.0 volume-layout instructions](#0140-one-data-volume).
 
 ## 0.15.0: bounded import windows
 
-Batch imports materialize one disposable entry at a time. The positive settings
+In 0.15.0, batch imports materialized one disposable entry at a time. The positive settings
 `VAULT_INGESTION_BATCH_MAX_FILES=4` and `VAULT_INGESTION_BATCH_MAX_MB=512` set
-per-import upper bounds; the sequential materializer currently uses one file.
+per-import upper bounds.
 A selected entry larger than the byte bound is refused before extraction.
 Archive containers and durable upload sources have separate existing limits.
 

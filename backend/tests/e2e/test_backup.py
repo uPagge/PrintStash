@@ -17,9 +17,11 @@ from pathlib import Path
 import pytest
 
 from app.core.config import _overlay
+from app.core.telemetry_sampling import TelemetryInterval
 from app.db.models import File
 from app.modules.work.jobs import jobs
 from tests.e2e._backup_helpers import setup_and_login as _setup_and_login
+from tests.e2e._backup_helpers import sign_in
 from tests.e2e._jobs import completed_job, create_backup
 from tests.e2e._jobs import settle as settle_jobs
 from tests.paths import FIXTURES_DIR
@@ -64,10 +66,18 @@ class TestBackupRestore:
         monkeypatch.setitem(_overlay, "data_root", tmp_path)
         path = tmp_path / "analytics.duckdb"
         at = datetime(2026, 1, 1, tzinfo=UTC)
-        append_duckdb(path, [from_snapshot(1, at, None, None)], 90)
+        append_duckdb(
+            path,
+            [from_snapshot(1, at, None, None)],
+            90,
+            interval=TelemetryInterval.SECONDS_5,
+        )
         created = await create_backup(api, headers)
         append_duckdb(
-            path, [from_snapshot(2, at + timedelta(seconds=5), None, None)], 90
+            path,
+            [from_snapshot(2, at + timedelta(seconds=5), None, None)],
+            90,
+            interval=TelemetryInterval.SECONDS_5,
         )
 
         restored = await api.post(
@@ -151,6 +161,7 @@ class TestBackupRestore:
         )
 
         assert restored.status_code == 200, restored.text
+        headers = await sign_in(api)
         recovered = await api.get(f"/api/v1/models/{model['id']}", headers=headers)
         assert recovered.status_code == 200, recovered.text
         assert recovered.json()["name"] == "Recoverable Benchy"
@@ -176,6 +187,7 @@ class TestBackupRestore:
             f"/api/v1/backups/{backup['backup_id']}/restore", headers=headers
         )
         assert restored.status_code == 200, restored.text
+        headers = await sign_in(api)
 
         selected = await api.post(
             f"/api/v1/ingest/archive/{inspection['result']['archive_id']}/select",
@@ -224,6 +236,7 @@ class TestBackupRestore:
             f"/api/v1/backups/{backup['backup_id']}/restore", headers=headers
         )
         assert restored.status_code == 200, restored.text
+        headers = await sign_in(api)
         downloaded = await api.get(f"/api/v1/files/{file_id}/download", headers=headers)
         assert downloaded.status_code == 200, downloaded.text
         assert downloaded.content == original
@@ -272,6 +285,7 @@ class TestBackupRestore:
             f"/api/v1/backups/{backup_id}/restore", headers=headers
         )
         assert restored.status_code == 200, restored.text
+        headers = await sign_in(api)
         assert restored.json()["restored_files"] >= 1
 
         back = await api.get(f"/api/v1/models/{model_id}", headers=headers)
@@ -311,6 +325,7 @@ class TestBackupRestore:
             f"/api/v1/backups/{created['backup_id']}/restore", headers=headers
         )
         assert restored.status_code == 200, restored.text
+        headers = await sign_in(api)
 
         again = await create_backup(api, headers)
 

@@ -1,10 +1,10 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { refreshLibraryMetadata } from "@/features/library/metadata";
 import { getSessionVersion, requireSessionVersion } from "@/lib/session-transport";
 import { ChevronDown, Folder } from "lucide-react";
 import { useState } from "react";
 import { uiText } from "@/lib/locale";
 import { useI18n, useUiLocale } from "@/lib/i18n";
+import { libraryWrite } from "@/lib/library-changes";
 import { useRouter } from "@/lib/navigation";
 import { createMultipartModel } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
@@ -98,9 +98,10 @@ export function NewMultipartModelModal({
         collection_id: target?.id ?? null,
       };
       if (selected.size) payload.parts = initialParts([...selected.values()]);
-      const created = await createMultipartModel(payload);
+      const created = await libraryWrite(client, { kind: "membership" }, () =>
+        createMultipartModel(payload),
+      );
       requireSessionVersion(session);
-      refreshLibraryMetadata(client, session);
       closeModal();
       router.push(detailHref(created.id, returnTo));
     } catch (cause) {
@@ -226,11 +227,16 @@ export function NewMultipartModelModal({
             <p role="status" className="text-sm text-muted-foreground">
               {t("multipart.selectedCount", { count: String(selected.size) })}
             </p>
-            <div className="flex w-full justify-end gap-2 sm:w-auto">
+            <div className="flex w-full flex-wrap justify-end gap-2 sm:w-auto">
               <Button type="button" variant="outline" onClick={closeModal} disabled={busy}>
                 {t("multipart.cancel")}
               </Button>
-              <Button type="submit" loading={busy} disabled={selectingFolder}>
+              <Button
+                type="submit"
+                className="h-auto min-h-9 max-w-full whitespace-normal py-2"
+                loading={busy}
+                disabled={selectingFolder}
+              >
                 {t("multipart.create")}
               </Button>
             </div>

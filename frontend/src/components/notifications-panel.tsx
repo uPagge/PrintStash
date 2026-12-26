@@ -1,8 +1,8 @@
 "use client";
 
+import { formatDateTime } from "@/components/settings/settings-format";
 import { SettingsCard, SettingsEmptyRow, SettingsSwitch } from "@/components/settings-card";
 import { SETTINGS_FIELD } from "@/components/settings-controls";
-import { currentLocale } from "@/lib/locale";
 import { uiText } from "@/lib/locale";
 import { useUiLocale } from "@/lib/i18n";
 
@@ -44,6 +44,7 @@ import { FieldErrors } from "@/components/ui/field-errors";
 import { FormField } from "@/components/ui/form-field";
 import { useFormValidation } from "@/lib/form-validation";
 import { ApiError, parseApiError, userMessage } from "@/lib/errors";
+import { notificationFailureMessage, notificationFailureTitle } from "@/lib/notification-failures";
 import { captureEditingBase } from "@/lib/api/editing";
 import type { EditingBase } from "@/types/editing";
 import type { NotificationsSettings, NotificationChannelUpdate } from "@/types";
@@ -599,7 +600,13 @@ export function NotificationsPanel({
       const result = await commands.test(id, session);
       if (current(session)) {
         if (result.ok) deps.toast.success(uiText("Test notification sent."));
-        else deps.toast.warning(uiText("Test failed"), result.error ?? undefined);
+        else
+          deps.toast.warning(
+            uiText("Test failed"),
+            result.failure === null
+              ? undefined
+              : notificationFailureMessage(result.failure, result.http_status),
+          );
       }
     } catch (error) {
       if (current(session)) deps.toast.error(error);
@@ -738,7 +745,7 @@ export function NotificationsPanel({
                             <span
                               className="settings-status"
                               data-tone="warning"
-                              title={ch.last_error ?? undefined}
+                              title={notificationFailureTitle(ch)}
                             >
                               {uiText("Auto-disabled")}
                             </span>
@@ -761,7 +768,7 @@ export function NotificationsPanel({
                       <span
                         className="settings-status"
                         data-tone={badge.tone}
-                        title={ch.last_error ?? undefined}
+                        title={notificationFailureTitle(ch)}
                       >
                         {badge.text}
                       </span>
@@ -934,12 +941,12 @@ export function NotificationsPanel({
                         <span className="text-muted-foreground">×{d.attempts}</span>
                       )}
                       <span className="text-muted-foreground">
-                        {d.created_at ? new Date(d.created_at).toLocaleString(currentLocale()) : ""}
+                        {d.created_at ? formatDateTime(d.created_at) : ""}
                       </span>
                       <span
                         className="settings-status"
                         data-tone={badge.tone}
-                        title={d.last_error ?? undefined}
+                        title={notificationFailureTitle(d)}
                       >
                         {badge.text}
                       </span>

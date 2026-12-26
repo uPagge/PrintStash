@@ -1,8 +1,8 @@
 # PrintStash Vault
 
-Self-hosted 3D printing asset manager: a vault of logical Models backed by
-versioned file artifacts, with slicer metadata, printer presence, and trash
-retention. This file pins the project's domain language.
+Self-hosted 3D printing workspace, from model library to printer: a vault of
+logical Models backed by versioned file artifacts, with slicer metadata,
+printer presence, and trash retention. This file pins the project's domain language.
 
 ## Language
 
@@ -81,15 +81,34 @@ Metadata and thumbnails are Derivatives produced by Jobs after the commit;
 their failure never invalidates an otherwise complete Artifact. Ingest Jobs and
 revision attachment call this service; nothing else re-implements it.
 
+**Design Version**:
+One immutable state of a Model's design: its geometry Artifacts, with the
+Revisions sliced from them and their print history. Versions form an
+append-only graph inside one Model. Each records its parent versions (none for
+the first, several for a merge), a number that only grows, an optional label
+and notes, its author and when it was added. Only the label, notes and
+archived state change after creation. A Model always has one **active**
+version, which cards, quick print, print options and new share links use. The
+**latest** version and the version a user has **selected** are independent of
+it: adding a version or printing one never activates it; only an explicit
+activation does. The first version is active when the Model is created. Each
+source geometry SHA-256 belongs to exactly one version of one Model, and the
+Model's creation hash is a source of its first version.
+_Avoid_: File.version (the Artifact counter), Project Version (a slicer
+project save, which never creates a Design Version), variant, iteration
+
 **Revision**:
 A G-code Artifact with test-outcome bookkeeping (label, status, notes,
-recommended marker). Revision numbers are derived from version order, never
-stored. A Model with at least one live G-code revision has exactly one
-recommended revision; a Model with no live G-code — none uploaded, or every
-revision deleted — has none, and the recommended marker is null. The first
-upload claims the marker (enforced in artifact persistence), marking another
-clears it from the rest, and deleting the recommended revision promotes the
-newest surviving revision (or leaves none when it was the last).
+recommended marker), belonging to one Design Version. Revision numbers are
+derived from version order within that Design Version, never stored. A Design
+Version with at least one live G-code revision has exactly one recommended
+revision; one with no live G-code — none uploaded, or every revision deleted —
+has none. The first upload claims the marker (enforced in artifact
+persistence), marking another clears it from the rest of that Design Version
+only, clearing it without marking another is refused, and deleting the
+recommended revision promotes the newest surviving revision of the same
+Design Version (or leaves none when it was the last). Nothing ever falls back
+to another Design Version's G-code.
 
 **Model views**:
 The read-model module (`modules/library/model_views`) — single owner of every
@@ -334,10 +353,21 @@ existing bytes.
 
 **Source archive**:
 An archive file (ZIP, 7z, RAR, tar) found by a scan of an External library
-whose archive mode is `list` (`ExternalLibrary.archive_mode`). It is listed under
-the collection of its folder and downloaded from the source; it is never opened,
-hashed or copied, and it is neither a Model nor an Artifact. Scans own the rows
-in `source_archives`: an archive missing from a completed scan is removed.
+whose archive mode is `list` or `index` (`ExternalLibrary.archive_mode`). It is
+listed under the collection of its folder and downloaded from the source; it is
+never copied or changed, and it is neither a Model nor an Artifact. Scans own
+the rows in `source_archives`: an archive missing from a completed scan is
+removed. With mode `index` the scan also reads it to index its archive members.
+
+**Archive member**:
+A linked Artifact a scan indexed from inside a Source archive, including from
+archives nested inside it up to the archive layer limit (`archive_members`).
+Its source key is its path with each archive as a folder, and its *chain* names
+it in each layer. Its bytes are extracted on demand and verified, never stored.
+Each archive is reconciled as one unit: re-read only when its signature
+changed, removed as a whole when it vanishes (one absence for the mass-removal
+guard), and followed when it moves. Parts a scan could not open are recorded
+with their reason in `archive_index_skips`.
 
 ### Background work
 
@@ -389,7 +419,7 @@ re-derives every Artifact at backfill priority.
 
 ## Flagged ambiguities
 
-- **"Model"** also names ORM classes (`db/models.py`) and printer hardware
+- **"Model"** also names ORM classes (`db/models/`) and printer hardware
   models (`Metadata.printer_model`). In conversation, unqualified "Model"
   means the library asset.
 - **"Backend"** means the StorageBackend adapter in storage discussions,

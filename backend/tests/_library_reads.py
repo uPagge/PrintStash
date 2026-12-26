@@ -28,6 +28,9 @@ LIBRARY_READS = [
     ),
     pytest.param("/api/v1/models/browse", {"limit": 10}, id="mixed-browse"),
     pytest.param(
+        "/api/v1/models/browse/selection", {"limit": 10}, id="browse-selection"
+    ),
+    pytest.param(
         "/api/v1/outliner/collections", {"limit": 10}, id="outliner-collections"
     ),
     pytest.param("/api/v1/outliner/entries", {"limit": 10}, id="outliner-entries"),
@@ -45,6 +48,7 @@ LIBRARY_READS = [
     pytest.param("/api/v1/models/outliner", {"limit": 10}, id="outliner"),
     pytest.param("/api/v1/models/facets", {}, id="facets"),
     pytest.param("/api/v1/models/stats", {}, id="vault-stats"),
+    pytest.param("/api/v1/models/stats/library", {}, id="library-counts"),
     pytest.param("/api/v1/multipart-models", {"limit": 10}, id="multipart-models"),
     pytest.param("/api/v1/documents", {"limit": 10}, id="documents"),
     pytest.param("/api/v1/documents/trash", {}, id="document-trash"),

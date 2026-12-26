@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.core.telemetry_sampling import TelemetryInterval
 from app.core.time import ensure_utc, utcnow
 from app.db.models import DerivativeKind, FileType, InsightKind, PrintJobState
-from app.modules.administration import runtime_config
 from app.modules.analytics.operational_insights import (
     IdlePrinterEvidence,
     SpoolShortageEvidence,
@@ -19,7 +19,7 @@ from app.modules.analytics.telemetry import (
     TelemetrySample,
     append_duckdb,
 )
-from app.modules.printing.spoolman import SpoolmanError
+from app.modules.printing.spoolman import SpoolmanError, SpoolmanFailure
 from tests.factories import (
     build_derivative,
     build_file,
@@ -68,6 +68,7 @@ class TestFleetImbalance:
                 if not gap or seconds != 20
             ],
             None,
+            interval=TelemetryInterval.SECONDS_5,
         )
 
         results = evaluate_operations(db_session, path)
@@ -85,21 +86,14 @@ class TestFleetImbalance:
 class TestSpoolShortage:
     @pytest.mark.parametrize("remaining", [None, 90, 150])
     def test_compares_selected_spool_with_total_queued_grams(
-        self, db_session, tmp_path, monkeypatch, remaining
+        self, db_session, tmp_path, spoolman, remaining
     ):
         file = build_file(
             db_session, build_model(db_session), metadata={"filament_weight_g": 60}
         )
         for _ in range(2):
             build_print_job(db_session, file, state=PrintJobState.QUEUED, spool_id=7)
-        runtime_config.set_spoolman_config(db_session, base_url="http://spoolman.local")
-        runtime_config.set_spoolman_enabled(db_session, True)
-        client = AsyncMock()
-        client.list_spools.return_value = [{"id": 7, "remaining_weight": remaining}]
-        monkeypatch.setattr(
-            "app.modules.analytics.operational_insights.get_spoolman_client",
-            lambda _session: client,
-        )
+        spoolman({"id": 7, "remaining_weight": remaining})
 
         report = evaluate_operations(db_session, tmp_path / "ledger.duckdb")
 
@@ -130,10 +124,9 @@ class TestFleetQueueMatching:
 
 
 @pytest.fixture
-def spoolman(db_session, monkeypatch):
+def spoolman(make_system_config, monkeypatch):
     """Enable Spoolman and answer its inventory with the given records."""
-    runtime_config.set_spoolman_config(db_session, base_url="http://spoolman.local")
-    runtime_config.set_spoolman_enabled(db_session, True)
+    make_system_config(spoolman_enabled=True, spoolman_base_url="http://spoolman.local")
     client = AsyncMock()
     monkeypatch.setattr(
         "app.modules.analytics.operational_insights.get_spoolman_client",
@@ -191,7 +184,9 @@ class TestSpoolShortageEvidence:
             db_session, build_model(db_session), metadata={"filament_weight_g": 60}
         )
         _queue(db_session, file)
-        spoolman().list_spools.side_effect = SpoolmanError("unreachable")
+        spoolman().list_spools.side_effect = SpoolmanError(
+            "unreachable", code=SpoolmanFailure.UNREACHABLE
+        )
 
         report = evaluate_operations(db_session, tmp_path / "ledger.duckdb")
 

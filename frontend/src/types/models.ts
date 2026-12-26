@@ -1,6 +1,7 @@
 import type { JobProductionCost, PrinterExpenses } from "./production-costing";
 import type { ModelPreviews } from "./previews";
 import type { EditingBase } from "./editing";
+import type { PlannedSpoolRead, ReportedSpoolRead } from "./print-spools";
 import type { PreviewLook } from "./config";
 import type {
   PrintJobIdentityRead,
@@ -105,6 +106,7 @@ export interface FileRead {
     | "dxf"
     | "resin";
   version: number;
+  design_version_id: number;
   gcode_revision_number?: number | null;
   size_bytes: number;
   sha256: string;
@@ -116,8 +118,60 @@ export interface FileRead {
   is_external?: boolean;
   uploaded_at: string;
   metadata: MetadataRead | null;
+  /** The compact mesh the 3D viewer reads, once derived. */
+  viewer_mesh_url?: string;
   tags: string[];
 }
+
+/** How a Design Version came to exist: recorded on upload or reconstructed by the upgrade. */
+export type DesignVersionOrigin = "created" | "migrated";
+
+export interface DesignVersionParentRead {
+  id: number;
+  number: number;
+}
+
+export interface DesignVersionRead {
+  id: number;
+  model_id: number;
+  number: number;
+  label: string | null;
+  notes: string | null;
+  origin: DesignVersionOrigin;
+  created_at: string;
+  created_by: number | null;
+  created_by_name: string | null;
+  archived_at: string | null;
+  is_active: boolean;
+  parents: DesignVersionParentRead[];
+  file_count: number;
+  gcode_count: number;
+  primary_file_id: number | null;
+  recommended_file_id: number | null;
+  prints: { completed: number; failed: number; last_printed_at: string | null };
+  estimated_filament_g: number | null;
+  estimated_time_s: number | null;
+  dimensions: { x_mm: number; y_mm: number; z_mm: number } | null;
+}
+
+export interface DesignVersionPage {
+  model_id: number;
+  active_design_version_id: number | null;
+  total: number;
+  items: DesignVersionRead[];
+  next_before: number | null;
+}
+
+export interface DesignVersionUpdate {
+  label?: string | null;
+  notes?: string | null;
+  archived?: boolean;
+}
+
+export type DesignVersionPreflightRead =
+  | { status: "available" }
+  | { status: "duplicate"; design_version_id: number; design_version_number: number }
+  | { status: "conflict"; model_id: number | null; model_name: string | null };
 
 export interface TrashedSourceFileRead {
   id: number;
@@ -169,6 +223,8 @@ export interface ModelRead {
   starred: boolean;
   /** Opaque; equal to a later `subscribed` acknowledgement's `revision` when no derivative changed. */
   derivatives_revision: string;
+  active_design_version_id: number | null;
+  design_version_count: number;
 }
 
 export interface ModelPrinterFileRead {
@@ -234,6 +290,10 @@ export interface ModelPrintJobRead {
   production_cost?: JobProductionCost | null;
   spool_id: number | null;
   spool_name: string | null;
+  planned_spools: PlannedSpoolRead[];
+  reported_spools: ReportedSpoolRead[];
+  plate_index: number | null;
+  batch_id: number | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
@@ -307,6 +367,18 @@ export interface TrashedModelRead {
   expires_at: string | null;
 }
 
+/** A trashed collection under a live parent; its trashed descendants go with it. */
+export interface TrashedCollectionRead {
+  id: number;
+  name: string;
+  path: string;
+  /** Where a restore puts it back; null at the library root. */
+  parent_path: string | null;
+  descendant_count: number;
+  deleted_at: string;
+  expires_at: string | null;
+}
+
 export interface TrashPurgeRead {
   purged_model_ids: number[];
   purged_count: number;
@@ -315,6 +387,10 @@ export interface TrashPurgeRead {
   storage_completed?: number;
   storage_pending?: number;
   storage_blocked?: number;
+}
+
+export interface CollectionTrashPurgeRead extends TrashPurgeRead {
+  purged_collection_ids: number[];
 }
 
 export type StorageCleanupStatus = "completed" | "pending" | "blocked" | "partial";
@@ -537,12 +613,15 @@ export type JobKind =
   | "backups.create"
   | "backups.retry_destination"
   | "backups.trash_gc"
+  | "derivatives.canonical_3mf"
   | "derivatives.gcode"
   | "derivatives.mesh"
   | "derivatives.previews"
+  | "derivatives.project_conversion"
   | "derivatives.plates"
   | "derivatives.project_profile"
   | "derivatives.toolpath"
+  | "derivatives.viewer_mesh"
   | "derivatives.viewer_stl"
   | "identity.retention"
   | "inference.model_download"
@@ -563,6 +642,11 @@ export type JobKind =
   | "notifications.deliver"
   | "notifications.retention"
   | "printing.dispatch"
+  | "printing.history_sync"
+  | "printing.energy"
+  | "printing.settle"
+  | "printing.backfill"
+  | "printing.energy_retention"
   | "search.caption"
   | "search.caption_queue"
   | "search.expand"
@@ -587,6 +671,7 @@ export type LaneName =
   | "maintenance"
   | "network"
   | "notify"
+  | "periodic"
   | "printing"
   | "reconcile"
   | "search"
@@ -600,7 +685,10 @@ export type DerivativeKind =
   | "previews"
   | "thumbnail"
   | "toolpath"
-  | "viewer_stl";
+  | "viewer_stl"
+  | "viewer_mesh"
+  | "canonical_3mf"
+  | "project_conversion";
 
 export type WorkPriority = "interactive" | "backfill";
 
@@ -682,22 +770,32 @@ export interface PlateRegion {
   max_y: number;
 }
 
-/** One plate of a slicer project 3MF: the backend's `FilePlateRead`. */
-export interface FilePlate {
+/** What the slicer saved about one plate of a project 3MF. */
+export interface DeclaredFilePlate {
   number: number;
   /** The slicer leaves a plate unnamed until the user names it. */
   name: string | null;
   object_count: number;
   /** Only a plate whose slicer saved a preview has one. */
   image_url: string | null;
+}
+
+/** A plate whose objects the build confirms: the backend's `FilePlateRead`. */
+export interface FilePlate extends DeclaredFilePlate {
   region: PlateRegion;
 }
 
-/** A 3MF's plates; empty until the `plates` derivative is `ready`. */
-export interface FilePlates {
-  state: DerivativeState;
-  plates: FilePlate[];
+/** A plate the build does not confirm, so no part of it can be shown alone. */
+export interface UnplacedFilePlate extends DeclaredFilePlate {
+  region: null;
 }
+
+export type PlatePlacementIssue = "plate_layout_mismatch" | "plate_bed_unknown";
+
+/** A 3MF's plates; empty until the `plates` derivative is `ready`. */
+export type FilePlates =
+  | { state: DerivativeState; placement_issue: null; plates: FilePlate[] }
+  | { state: "ready"; placement_issue: PlatePlacementIssue; plates: UnplacedFilePlate[] };
 
 export interface DerivativeRead {
   kind: DerivativeKind;
@@ -944,8 +1042,15 @@ export interface PublicFileRead {
   filament_cost: number | null;
   material_type: string | null;
   material_brand: string | null;
+  /** The compact mesh the public 3D viewer reads; omitted until derived. */
+  viewer_mesh_url?: string | null;
 }
 
+/**
+ * The anonymous share page's reading of backend `PublicModelRead`. It declares
+ * only what the page uses; `tests/repo/public-share-contract.test.ts` checks it
+ * against the published OpenAPI schema.
+ */
 export interface PublicModelRead {
   name: string;
   description: string | null;
@@ -960,9 +1065,10 @@ export interface ShareLinkRead {
   id: number;
   model_id: number;
   expires_at: string;
-  revoked_at: string | null;
+  revoked_at?: string | null;
   allow_download: boolean;
-  revision_file_ids: number[] | null;
+  revision_file_ids?: number[] | null;
+  design_version_id?: number | null;
   access_count: number;
   created_at: string;
   is_active: boolean;
@@ -977,6 +1083,7 @@ export interface ShareLinkCreate {
   expires_in_days: number;
   allow_download: boolean;
   revision_file_ids?: number[] | null;
+  design_version_id?: number;
 }
 
 export interface ListModelsParams {
@@ -1124,7 +1231,7 @@ export interface TagCreate {
   name: string;
 }
 
-export interface CollectionRead {
+export interface CollectionRead extends EditingBase {
   id: number;
   name: string;
   slug: string;
@@ -1136,6 +1243,11 @@ export interface CollectionRead {
   /** False lets a folder view skip the readme request entirely. */
   has_readme: boolean;
   has_custom_cover?: boolean;
+}
+
+/** A Collection's description, with the version of the Collection it was read at. */
+export interface CollectionReadmeRead extends EditingBase {
+  readme: string | null;
 }
 
 export type CollectionCover =

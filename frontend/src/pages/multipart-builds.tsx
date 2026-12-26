@@ -1,12 +1,5 @@
-import {
-  ArrowLeft,
-  ArrowRight,
-  Boxes,
-  CheckCircle2,
-  Clock3,
-  History,
-  RefreshCw,
-} from "lucide-react";
+import { ArrowLeft, ArrowRight, CheckCircle2, Clock3, History, RefreshCw } from "lucide-react";
+import { MultipartSet } from "@/components/ui/multipart-set";
 import { Card } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -27,6 +20,7 @@ import { onAuthChange } from "@/lib/auth-store";
 import { getSessionVersion } from "@/lib/session-transport";
 import { ApiError } from "@/lib/errors";
 import { usePrinters } from "@/lib/queries";
+import { requestKey } from "@/lib/request-key";
 import { modelDetailOptions } from "@/features/library/model-detail";
 import { multipartDetailOptions } from "@/features/library/multipart";
 import { buildListOptions, buildDetailOptions, useBuildCommands } from "@/features/library/builds";
@@ -65,13 +59,16 @@ function errorKey(message: string): MessageKey {
 
 export default function MultipartBuildsPage(): React.ReactNode {
   useUiLocale();
-  const { id } = useParams({ strict: false });
+  // The setup gate can retain the outgoing page after its route has retired.
+  // Only an active match without an id represents the Build history list.
+  const params = useParams({ strict: false, shouldThrow: false });
   const search = useSearchParams();
   const [session] = useState(getSessionVersion);
   const currentSession = useSyncExternalStore(onAuthChange, getSessionVersion);
   const { user, loading } = useAuth();
-  if (loading || session !== currentSession) return null;
+  if (!params || loading || session !== currentSession) return null;
   if (!user) return <Navigate to="/login" replace />;
+  const { id } = params;
   return id ? (
     <BuildDetail key={id} id={Number(id)} />
   ) : (
@@ -170,14 +167,14 @@ function BuildList() {
             <FieldErrors errors={validation.errors}>
               <div className="flex items-center gap-3 border-b px-4 py-4 sm:px-5">
                 <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted">
-                  <Boxes className="h-4 w-4" aria-hidden />
+                  <MultipartSet className="h-4 w-4" aria-hidden />
                 </div>
                 <div className="min-w-0">
                   <h2 className="text-sm font-semibold">{t("build.plan")}</h2>
                   <p className="text-xs text-muted-foreground">{t("build.planHelp")}</p>
                 </div>
               </div>
-              <div className="grid lg:grid-cols-2">
+              <div className="grid @min-[50rem]/page:grid-cols-2">
                 <div className="space-y-5 p-4 sm:p-5">
                   <FormField label={t("build.name")} htmlFor="build-name">
                     <Input
@@ -206,7 +203,7 @@ function BuildList() {
                 </div>
                 <section
                   aria-label={t("build.sourceSet")}
-                  className="border-t bg-muted/30 p-4 sm:p-5 lg:border-l lg:border-t-0"
+                  className="border-t bg-muted/30 p-4 sm:p-5 @min-[50rem]/page:border-l @min-[50rem]/page:border-t-0"
                 >
                   <h3 className="mb-3 text-xs font-semibold text-muted-foreground">
                     {t("build.sourceSet")}
@@ -338,7 +335,7 @@ function BuildList() {
                     className="flex flex-wrap items-center gap-3 px-4 py-4 transition-colors duration-press hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-5"
                   >
                     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-muted">
-                      <Boxes className="h-4 w-4 text-muted-foreground" aria-hidden />
+                      <MultipartSet className="h-4 w-4 text-muted-foreground" aria-hidden />
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="break-words text-sm font-semibold">{build.name}</p>
@@ -348,7 +345,7 @@ function BuildList() {
                         {t("build.objectCount", { count: String(build.object_quantity) })}
                       </p>
                     </div>
-                    <span className="flex w-full items-center gap-1.5 pl-12 text-xs text-muted-foreground sm:w-auto sm:pl-0">
+                    <span className="flex w-full items-center gap-1.5 pl-12 text-xs text-muted-foreground @min-[36rem]/page:w-auto @min-[36rem]/page:pl-0">
                       {build.completed ? (
                         <CheckCircle2 className="h-4 w-4 text-success" aria-hidden />
                       ) : (
@@ -363,7 +360,7 @@ function BuildList() {
                       )}
                     </span>
                     <ArrowRight
-                      className="hidden h-4 w-4 shrink-0 text-muted-foreground sm:block"
+                      className="hidden h-4 w-4 shrink-0 text-muted-foreground @min-[36rem]/page:block"
                       aria-hidden
                     />
                   </Link>
@@ -580,14 +577,14 @@ function BuildPart({
   const excessAccepted = acceptedExcess === excess;
   return (
     <section
-      className="space-y-5 rounded-lg border border-border bg-card p-5"
+      className="@container/part space-y-5 rounded-lg border border-border bg-card p-5"
       aria-label={part.name}
     >
       <div className="flex flex-wrap items-baseline justify-between gap-3">
-        <h2 className="text-lg font-semibold">{part.name}</h2>
+        <h2 className="wrap-anywhere text-lg font-semibold">{part.name}</h2>
         <p className="font-mono">{t("build.missing", { count: String(part.missing_units) })}</p>
       </div>
-      <dl className="grid grid-cols-2 gap-4 text-sm sm:grid-cols-4">
+      <dl className="grid grid-cols-2 gap-4 text-sm wrap-anywhere @min-[34rem]/part:grid-cols-4">
         {(
           [
             ["build.required", part.required_units],
@@ -602,7 +599,7 @@ function BuildPart({
           </div>
         ))}
       </dl>
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid gap-4 @min-[32rem]/part:grid-cols-2">
         <label className="space-y-2">
           {t("build.choice")}
           <select
@@ -692,7 +689,7 @@ function BuildPart({
         }
       >
         <FieldErrors errors={validation.errors}>
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 @min-[34rem]/part:grid-cols-3">
             <FormField label={t("build.unitsPerFile")} htmlFor={`build-units-${part.id}`}>
               <Input
                 id={`build-units-${part.id}`}
@@ -826,7 +823,7 @@ function Result({
         validation.handle(event, () => {
           event.preventDefault();
           if (disabled || changed) return;
-          const submitted = draft ?? { base: attempt, valid, key: crypto.randomUUID() };
+          const submitted = draft ?? { base: attempt, valid, key: requestKey() };
           setDraft(submitted);
           void mutate(() =>
             confirmBuildResult(buildId, attempt.id, {
@@ -865,7 +862,7 @@ function Result({
                   setDraft({
                     base: draft?.base ?? attempt,
                     valid: Number(event.target.value),
-                    key: crypto.randomUUID(),
+                    key: requestKey(),
                   });
                 }}
               />
@@ -880,7 +877,7 @@ function Result({
                   type="button"
                   variant="outline"
                   disabled={disabled}
-                  onClick={() => setDraft({ base: attempt, valid, key: crypto.randomUUID() })}
+                  onClick={() => setDraft({ base: attempt, valid, key: requestKey() })}
                 >
                   {t("library.reviewLatest")}
                 </Button>

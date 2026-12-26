@@ -2,16 +2,15 @@
 
 <a href="screenshots/printstash-logo-dark.gif#gh-dark-mode-only"><img src="screenshots/printstash-logo-dark.gif" alt="PrintStash logo" height="160" /></a><a href="screenshots/printstash-logo-light.gif#gh-light-mode-only"><img src="screenshots/printstash-logo-light.gif" alt="PrintStash logo" height="160" /></a>
 
-### From model to print
+### From model library to printer
 
-A self-hosted library for your 3D printing workflow. Browse models from local folders, NAS, and S3 in one place. Preview G-code, estimate costs, and send tested revisions to your printers.
+A self-hosted 3D printing workspace. Keep models from local folders, NAS, and S3 in one library, preview meshes and G-code, plan costs and filament, and send tested revisions to your printers.
 
 [![Release](https://img.shields.io/github/v/release/xiao-villamor/PrintStash?style=flat&label=Release&labelColor=252c36&color=414b5b)](https://github.com/xiao-villamor/PrintStash/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/xiao-villamor/PrintStash/ci.yml?branch=main&style=flat&label=CI&labelColor=252c36)](https://github.com/xiao-villamor/PrintStash/actions/workflows/ci.yml)
 [![Docker on GHCR](https://img.shields.io/badge/Docker-GHCR-414b5b?style=flat&labelColor=252c36&logo=docker&logoColor=white)](https://github.com/xiao-villamor/PrintStash/pkgs/container/printstash)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-414b5b?style=flat&labelColor=252c36)](./LICENSE)
+[![License: Elastic-2.0](https://img.shields.io/badge/License-Elastic--2.0-414b5b?style=flat&labelColor=252c36)](./LICENSE)
 [![Core: stable](https://img.shields.io/badge/Core-Stable-225b48?style=flat&labelColor=252c36)](#project-status--roadmap)
-[![Integrations: beta](https://img.shields.io/badge/Integrations-Beta-714b27?style=flat&labelColor=252c36)](#printer-compatibility)
 
 [**Quick Start**](#quick-start) · [**Documentation**](https://www.printstash.org/en/docs/) · [**Releases**](https://github.com/xiao-villamor/PrintStash/releases) · [**Contributing**](#contributing)
 
@@ -80,17 +79,17 @@ automatic routing; unknown material state does not.
 status, upload/start, and pause/resume/cancel. Uploads use plain-text G-code
 unless noted.
 
-| Integration | Status | Capabilities and limits |
+| Integration | Printers | Capabilities and limits |
 | --- | --- | --- |
-| **Moonraker / Klipper** | Stable | Remote files, matching print history, measured filament use |
-| **Elegoo Neptune 4 / Pro / Plus / Max** | Via Moonraker | Dedicated setup preset |
-| **Bambu LAN** | Beta | Syncs G-code and 3MF files under `/cache`. External-job file recovery depends on the cache; remote deletion is unavailable |
-| **PrusaLink** | Beta | Local FDM; remote files and validated `.bgcode` upload. No Prusa Connect |
-| **OctoPrint / OctoPi** | Beta | Remote files |
-| **Elegoo Centauri Carbon / Carbon 2** | Beta | No file listing or history import. Carbon 2 upload unconfirmed on hardware |
+| **Moonraker / Klipper** | Any Klipper printer whose Moonraker API is reachable, such as Voron, RatRig and QIDI | Remote files, print history, measured filament use |
+| **Elegoo Neptune 4** | Neptune 4, Pro, Plus and Max | Connects through Moonraker with its own setup preset |
+| **Bambu LAN** | Bambu Lab printers in LAN Only and Developer Mode | Choose AMS feeds on A1, A1 mini, P1P, P1S, X1C and X1E. Syncs G-code and 3MF files under `/cache`. External-job file recovery depends on the cache; remote deletion is unavailable |
+| **PrusaLink** | Prusa printers running PrusaLink, such as MK4, XL, MINI and Core One | Remote files and validated `.bgcode` upload. No Prusa Connect or SLA |
+| **OctoPrint / OctoPi** | Any printer connected to OctoPrint, including Marlin printers such as the Ender 3 and Prusa MK3 | Remote files; history from each file's latest run |
+| **Elegoo Centauri** | Centauri Carbon and Carbon 2 | Upload and print history. No file listing. Carbon 2 upload unconfirmed on hardware |
 
-Hardware validation is limited, especially for beta integrations; automated tests
-are not printer certification. Check the [printer guide](https://www.printstash.org/en/docs/guides/printers/)
+Automated tests run against emulators and are not printer certification, so
+supervise the first print on a new printer or firmware. Check the [printer guide](https://www.printstash.org/en/docs/guides/printers/)
 for setup, firmware limits, and unsupported actions.
 
 ## Documentation
@@ -108,24 +107,26 @@ See the [repository guides](docs/README.md) for deployment and operator referenc
 
 ## Project Status & Roadmap
 
-**PrintStash 0.16.0 on `main`** includes a larger attachment reader, playable
-video, PDF fit controls, a more readable Model description, and updates to
-printer workflows and production costing. See the [0.16.0 changelog](CHANGELOG.md#0160)
-and [GitHub Releases](https://github.com/xiao-villamor/PrintStash/releases) for
+**PrintStash 0.17.1 on `main`** adds German and Simplified Chinese to the
+interface, a more reliable browser extension, and fixes for older x86-64 CPUs
+and re-imports on network storage. It builds on 0.17.0, which redesigned
+Statistics and added read-only Library sources. See the
+[0.17.1 changelog](CHANGELOG.md#0171) and
+[GitHub Releases](https://github.com/xiao-villamor/PrintStash/releases) for
 published images.
 
 **Stable today:** the library, G-code revisions with known-good tagging, backups and restore,
-and the one-container Docker deploy on SQLite. **Beta:** the printer integrations marked Beta
-in [Printer Compatibility](#printer-compatibility), meaning Bambu LAN, PrusaLink, OctoPrint and
-the Elegoo Centauri Carbon models.
+and the one-container Docker deploy on SQLite. Available printer actions depend on the
+integration; see [Printer Compatibility](#printer-compatibility).
 
-**Planning an upgrade to 0.16.0?** Verify a backup and upgrade all API and
-worker processes together. See the [0.16.0 upgrade instructions](UPGRADE.md#0160-notes)
-for the database changes and rollback steps.
+**Planning an upgrade to 0.17.1?** Verify a backup and upgrade all API and
+worker processes together. See the [0.17.1 upgrade instructions](UPGRADE.md#0171-notes);
+from 0.16.0 or earlier, also read the [0.17.0 notes](UPGRADE.md#0170-notes).
 
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for development and contribution guidelines.
+See [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request. Code
+contributions require an issue a maintainer has accepted first.
 [Report bugs](https://github.com/xiao-villamor/PrintStash/issues),
 [discuss ideas](https://github.com/xiao-villamor/PrintStash/discussions), or help
 with translations, documentation, and printer testing.
@@ -136,11 +137,17 @@ Report vulnerabilities through [SECURITY.md](./SECURITY.md).
 
 ## License
 
-[GNU AGPL-3.0](./LICENSE).
+PrintStash is source-available under the [Elastic License 2.0](./LICENSE)
+(ELv2). You may use, copy, modify, and self-host it, including inside your
+business. You may not provide PrintStash to third parties as a hosted or
+managed service, or remove or circumvent its license keys and notices.
+
+Releases up to 0.16.0 remain available under the GNU AGPL-3.0 they were
+released with.
 
 ## Trademark
 
-PrintStash is the name and mark of this self-hosted, open-source project,
+PrintStash is the name and mark of this self-hosted, source-available project,
 published at [xiao-villamor/PrintStash](https://github.com/xiao-villamor/PrintStash)
 and [printstash.org](https://www.printstash.org). It is not affiliated with,
 endorsed by, or connected to any separately hosted service using the same name.

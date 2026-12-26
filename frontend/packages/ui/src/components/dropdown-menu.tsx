@@ -15,7 +15,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
-import { DURATION, useMountTransition } from "../lib/overlay";
+import { bottomSheetMotion, DURATION, useMountTransition } from "../lib/overlay";
 import { cn } from "../lib/utils";
 
 const GUTTER = 8;
@@ -46,8 +46,8 @@ export interface DropdownMenuProps {
   anchorElement?: HTMLElement | null;
   role?: "menu" | "listbox" | "dialog";
   "aria-label"?: AriaAttributes["aria-label"];
-  /** Escape a clipping ancestor while retaining the enclosing modal layer. */
-  portal?: boolean;
+  /** Escape clipping ancestors. A bottom sheet leaves the trigger bar usable below it. */
+  portal?: boolean | "bottom-sheet";
   className?: string;
   contentClassName?: string;
   /** Match a field trigger and place the panel just outside its border. */
@@ -79,9 +79,16 @@ export function DropdownMenu({
   const wrapperRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const descendants = useRef(new Set<HTMLElement>());
+  // React delivers a portaled layer's events through this wrapper, so a dialog
+  // opened from the panel stays part of it although it renders elsewhere.
+  const pointerFromLayer = useRef(false);
   const parent = useContext(DropdownContext);
   const [portalHost, setPortalHost] = useState<HTMLElement | null>(null);
-  const transition = useMountTransition(animate && open, field ? DURATION.fast : DURATION.press);
+  const sheet = portal === "bottom-sheet";
+  const transition = useMountTransition(
+    animate && open,
+    sheet ? DURATION.slow : field ? DURATION.fast : DURATION.press,
+  );
   const mounted = animate ? transition.mounted : open;
   const scope = useMemo<DropdownScope>(
     () => ({
@@ -115,9 +122,30 @@ export function DropdownMenu({
     if (!mounted || !wrapper || !panel) return;
     const configuredMaxHeight = getComputedStyle(panel).maxHeight;
     let activePointer: number | null = null;
+    let sheetHeight = panel.clientHeight;
     function position() {
       if (!wrapper || !panel || activePointer !== null) return;
       const box = wrapper.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      if (sheet && panel.parentElement) {
+        // Clip the whole trip above the trigger. The bar can grow with the
+        // bottom safe area or translated labels, including during rotation.
+        const top = viewport?.offsetTop ?? 0;
+        const frame = panel.parentElement;
+        frame.style.top = top + "px";
+        frame.style.height =
+          Math.max(0, Math.min(box.top - top, viewport?.height ?? innerHeight)) + "px";
+        const focused = document.activeElement;
+        if (
+          panel.clientHeight < sheetHeight &&
+          focused instanceof HTMLElement &&
+          panel.contains(focused)
+        ) {
+          focused.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+        sheetHeight = panel.clientHeight;
+        return;
+      }
       const gap = field ? 4 : GAP;
       const anchor = anchorPoint
         ? {
@@ -127,7 +155,6 @@ export function DropdownMenu({
             bottom: anchorPoint.y - gap,
           }
         : (anchorElement?.getBoundingClientRect() ?? box);
-      const viewport = window.visualViewport;
       const leftEdge = (viewport?.offsetLeft ?? 0) + GUTTER;
       const topEdge = (viewport?.offsetTop ?? 0) + GUTTER;
       const rightEdge = leftEdge + (viewport?.width ?? window.innerWidth) - GUTTER * 2;
@@ -135,7 +162,8 @@ export function DropdownMenu({
       panel.style.maxWidth = Math.max(0, rightEdge - leftEdge) + "px";
       if (field) panel.style.width = box.width + "px";
       const width = panel.offsetWidth;
-      const naturalHeight = panel.scrollHeight + panel.offsetHeight - panel.clientHeight;
+      const previousHeight = panel.clientHeight;
+      const naturalHeight = panel.scrollHeight + panel.offsetHeight - previousHeight;
       const limit = Number.parseFloat(configuredMaxHeight);
       const height = Number.isFinite(limit) ? Math.min(naturalHeight, limit) : naturalHeight;
       const preferredLeft = align === "end" && !anchorPoint ? anchor.right - width : anchor.left;
@@ -152,15 +180,19 @@ export function DropdownMenu({
           ? anchor.right + gap
           : anchor.left - gap - width
         : Math.max(leftEdge, Math.min(preferredLeft, rightEdge - width));
-      const below = Math.max(0, bottomEdge - anchor.bottom - gap);
-      const above = Math.max(0, anchor.top - gap - topEdge);
+      // Rotating the phone or scrolling a parent menu can move a submenu's
+      // trigger beyond the viewport. Only visible space can hold its options.
+      const startBelow = Math.max(topEdge, anchor.bottom + gap);
+      const endAbove = Math.min(bottomEdge, anchor.top - gap);
+      const below = Math.max(0, bottomEdge - startBelow);
+      const above = Math.max(0, endAbove - topEdge);
       const upward = height > below && above > below;
       const available = side ? bottomEdge - topEdge : upward ? above : below;
       const top = side
         ? Math.max(topEdge, Math.min(anchor.top, bottomEdge - height))
         : upward
-          ? Math.max(topEdge, anchor.top - gap - Math.min(height, available))
-          : Math.max(topEdge, Math.min(anchor.bottom + gap, bottomEdge));
+          ? Math.max(topEdge, endAbove - Math.min(height, available))
+          : Math.min(startBelow, bottomEdge);
       panel.style.left = left - (portal ? 0 : box.left + wrapper.clientLeft) + "px";
       panel.style.top = top - (portal ? 0 : box.top + wrapper.clientTop) + "px";
       panel.style.right = "auto";
@@ -169,6 +201,17 @@ export function DropdownMenu({
         ? Math.min(available, limit) + "px"
         : available + "px";
       panel.style.overflowY = height > available ? "auto" : "";
+      // When the keyboard opens or the phone rotates, the focused item may
+      // fall below the new edge. Ordinary scrolling must stay user-controlled.
+      const focused = document.activeElement;
+      if (
+        focused instanceof HTMLElement &&
+        focused !== panel &&
+        panel.contains(focused) &&
+        panel.clientHeight < previousHeight
+      ) {
+        focused.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
       panel.style.transformOrigin =
         side === "left"
           ? "right top"
@@ -212,6 +255,9 @@ export function DropdownMenu({
     }
     const observer = "ResizeObserver" in globalThis ? new ResizeObserver(schedulePosition) : null;
     observer?.observe(wrapper);
+    // Safe-area padding can move the trigger without resizing its content box.
+    if (sheet && wrapper.parentElement)
+      observer?.observe(wrapper.parentElement, { box: "border-box" });
     if (anchorElement) observer?.observe(anchorElement);
     observer?.observe(panel);
     // A transform on the parent menu moves this anchor without resizing it.
@@ -227,6 +273,10 @@ export function DropdownMenu({
     return () => {
       observer?.disconnect();
       cancelAnimationFrame(resizeFrame);
+      // The next placement must read the CSS limit, not our last viewport clamp.
+      // Treating that clamp as the content height can disable menu scrolling.
+      panel.style.removeProperty("max-height");
+      panel.style.removeProperty("overflow-y");
       parentMenu?.removeEventListener("transitionend", position);
       panel.removeEventListener("pointerdown", holdPosition, true);
       window.removeEventListener("pointerup", releasePosition, true);
@@ -244,6 +294,7 @@ export function DropdownMenu({
     portal,
     portalHost,
     onOpenChange,
+    sheet,
     field,
     submenu,
   ]);
@@ -251,6 +302,9 @@ export function DropdownMenu({
   useEffect(() => {
     if (!open) return;
     function onPointerDown(e: PointerEvent) {
+      const fromLayer = pointerFromLayer.current;
+      pointerFromLayer.current = false;
+      if (fromLayer) return;
       const target = e.target;
       if (
         target instanceof Node &&
@@ -276,6 +330,8 @@ export function DropdownMenu({
   }, [open, role]);
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    // A layer this panel opened, such as a confirmation, owns its own keys.
+    if (e.target instanceof Node && !ownsNode(e.target)) return;
     if (!open && !submenu) return;
     const triggerElement =
       returnFocusRef?.current ??
@@ -299,7 +355,11 @@ export function DropdownMenu({
       return;
     }
     if (portal && e.key === "Tab" && triggerElement) {
-      const fields = [...(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
+      // Listbox options can be buttons reached only by arrow keys. Counting
+      // them as tab stops would let Tab escape the portal after its last input.
+      const fields = [...(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])].filter(
+        (field) => field.tabIndex >= 0,
+      );
       const first = fields[0];
       const last = fields.at(-1);
       if (!e.shiftKey && e.target === triggerElement && first) {
@@ -368,6 +428,14 @@ export function DropdownMenu({
     items[next]?.focus();
   }
 
+  function ownsNode(node: Node) {
+    return (
+      !!wrapperRef.current?.contains(node) ||
+      !!panelRef.current?.contains(node) ||
+      [...descendants.current].some((panel) => panel.contains(node))
+    );
+  }
+
   // Keep the visible options in place during exit, even when the search is cleared.
   const [lastOpenChildren, setLastOpenChildren] = useState(children);
   if (field && open && children !== lastOpenChildren) {
@@ -383,24 +451,58 @@ export function DropdownMenu({
       data-state={animate ? transition.state : "open"}
       inert={!open || undefined}
       className={cn(
-        portal ? "fixed z-dropdown" : "absolute top-full z-dropdown mt-2",
-        align === "end" ? "right-0 origin-top-right" : "left-0 origin-top-left",
-        animate &&
+        sheet
+          ? "relative mx-auto max-h-full w-full max-w-lg overflow-y-auto overscroll-contain rounded-t-lg"
+          : cn(
+              portal ? "fixed z-dropdown" : "absolute top-full z-dropdown mt-2",
+              align === "end" ? "right-0 origin-top-right" : "left-0 origin-top-left",
+            ),
+        sheet && animate && bottomSheetMotion,
+        !sheet &&
+          animate &&
           (field
             ? "transition-[opacity,transform] duration-fast ease-out data-[state=closed]:opacity-0 data-[state=closed]:scale-content-enter motion-reduce:transition-none motion-reduce:data-[state=closed]:scale-100"
             : "transition-[opacity,transform] duration-press ease-out data-[state=closed]:opacity-0 data-[state=closed]:scale-95 motion-reduce:data-[state=closed]:scale-100"),
         contentClassName,
-        "rounded-lg",
+        !sheet && "rounded-lg",
       )}
     >
       {field && !open ? lastOpenChildren : children}
     </div>
   );
+  const layer =
+    sheet && mounted ? (
+      <div
+        className="fixed inset-x-0 z-dropdown flex items-end overflow-clip pt-2"
+        inert={!open || undefined}
+      >
+        <div
+          aria-hidden
+          data-state={animate ? transition.state : "open"}
+          className="absolute inset-0 touch-none bg-overlay-scrim transition-opacity duration-fast ease-out data-[state=closed]:opacity-0"
+          onClick={() => {
+            onOpenChange(false);
+            wrapperRef.current?.querySelector<HTMLElement>("[data-menu-trigger]")?.focus();
+          }}
+        />
+        {panel}
+      </div>
+    ) : (
+      panel
+    );
   return (
     <DropdownContext.Provider value={scope}>
-      <div ref={wrapperRef} className={cn("relative", className)} onKeyDown={onKeyDown}>
+      <div
+        ref={wrapperRef}
+        className={cn("relative", className)}
+        onKeyDown={onKeyDown}
+        onPointerDownCapture={(e) => {
+          if (open && e.target instanceof Node && !ownsNode(e.target))
+            pointerFromLayer.current = true;
+        }}
+      >
         {trigger}
-        {portal ? portalHost && createPortal(panel, portalHost) : panel}
+        {portal ? portalHost && createPortal(layer, portalHost) : layer}
       </div>
     </DropdownContext.Provider>
   );

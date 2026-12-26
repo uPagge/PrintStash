@@ -6,6 +6,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.core.config import _overlay
+from app.core.telemetry_sampling import TelemetryInterval
 from app.db.models import JobKind
 from app.modules.analytics.telemetry import TelemetryPrinterState as State
 from app.modules.analytics.telemetry import TelemetrySample, append_duckdb
@@ -61,6 +62,7 @@ class TestFleetAnalyticsHistory:
                 )
             ],
             None,
+            interval=TelemetryInterval.SECONDS_5,
         )
         response = await api.get(
             "/api/v1/analytics/fleet/history", headers=superuser_headers
@@ -76,3 +78,25 @@ class TestFleetAnalyticsHistory:
             "rate": 2 / 7,
         }
         assert any(interval["state"] == "offline" for interval in row["state"])
+
+    @pytest.mark.asyncio
+    async def test_orders_live_printers_by_name_then_id(
+        self, api, superuser_headers, e2e_db, work_engine, monkeypatch, tmp_path
+    ):
+        monkeypatch.setitem(_overlay, "data_root", tmp_path)
+        monkeypatch.setitem(
+            _overlay, "analytics_url", SecretStr("duckdb:///analytics.duckdb")
+        )
+        build_printer(e2e_db, "Beta", id=1)
+        build_printer(e2e_db, "Alpha", id=3)
+        build_printer(e2e_db, "Alpha", id=2)
+        build_printer(e2e_db, "Alpha", trashed=True)
+        nudge(JobKind.ANALYTICS_PROJECT)
+        work_engine.drain()
+
+        response = await api.get(
+            "/api/v1/analytics/fleet/history", headers=superuser_headers
+        )
+
+        assert response.status_code == 200, response.text
+        assert [row["printer_id"] for row in response.json()["rows"]] == [2, 3, 1]

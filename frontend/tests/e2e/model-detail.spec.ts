@@ -124,9 +124,8 @@ test.describe("model detail route", () => {
       route.fulfill({ json: [aTag({ name: "Short-editor tag" })] }),
     );
     await page.goto("/models/1");
-    await page
-      .getByRole("button", { name: "Edit details", description: "Edit details", exact: true })
-      .click();
+    await page.getByRole("button", { name: "More model actions", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Edit details", exact: true }).click();
     const editor = page.getByRole("dialog", { name: "Edit Model details" });
     const search = editor.getByRole("combobox", { name: "Model tags" });
     await search.fill("short-editor");
@@ -145,9 +144,8 @@ test.describe("model detail route", () => {
       }),
     );
     await page.goto("/models/1");
-    await page
-      .getByRole("button", { name: "Edit details", description: "Edit details", exact: true })
-      .click();
+    await page.getByRole("button", { name: "More model actions", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Edit details", exact: true }).click();
     const editor = page.getByRole("dialog", { name: "Edit Model details" });
     const collection = editor.getByRole("button", { name: collectionLabel, exact: true });
     const offset = await collection.evaluate((element) => {
@@ -162,9 +160,8 @@ test.describe("model detail route", () => {
   test("keeps the details save button clear of overlays", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/models/1");
-    await page
-      .getByRole("button", { name: "Edit details", description: "Edit details", exact: true })
-      .click();
+    await page.getByRole("button", { name: "More model actions", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Edit details", exact: true }).click();
     const editor = page.getByRole("dialog", { name: "Edit Model details" });
     const save = editor.getByRole("button", { name: "Save changes", exact: true });
     await expect(save).toBeEnabled();
@@ -670,17 +667,9 @@ test.describe("model detail route", () => {
   test("anchors the title editor without shifting header actions at 1080p", async ({ page }) => {
     await page.goto("/models/1");
     const title = page.getByRole("heading", { name: "skadis_kitchen-roll_screw", exact: true });
-    const favorite = page.getByRole("button", {
-      name: "Add skadis_kitchen-roll_screw to favorites",
-      exact: true,
-    });
     const actions = page.getByRole("button", { name: "More model actions", exact: true });
     const header = actions.locator("xpath=ancestor::header");
-    const controls = [
-      header.getByRole("button", { name: "Edit details", exact: true }),
-      favorite,
-      actions,
-    ];
+    const controls = [actions];
     await expect(title).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
     const originalHeader = await header.boundingBox();
@@ -738,8 +727,9 @@ test.describe("model detail route", () => {
     test(`keeps the in-place title editor inside a ${width}px viewport`, async ({ page }) => {
       await page.setViewportSize({ width, height: 844 });
       await page.goto("/models/1");
-      const rename = page.getByRole("button", { name: "Rename skadis_kitchen-roll_screw" });
-      await rename.click();
+      const heading = page.getByRole("heading", { name: "skadis_kitchen-roll_screw", exact: true });
+      await expect(heading).toBeVisible();
+      await page.keyboard.press("F2");
       const input = page.getByRole("textbox", { name: "Model name", exact: true });
       await input.fill("A long model title that still needs reachable editing controls");
       await page.evaluate(() => document.fonts.ready);
@@ -759,7 +749,7 @@ test.describe("model detail route", () => {
       ).toBe(true);
       await input.press("Escape");
       await expect(input).toHaveCount(0);
-      await expect(rename).toBeFocused();
+      await expect(heading).toBeFocused();
       await expect(
         page.getByRole("heading", { name: "skadis_kitchen-roll_screw", exact: true }),
       ).toBeVisible();
@@ -943,9 +933,8 @@ test.describe("model detail route", () => {
       });
     });
     await page.goto("/models/1");
-    await page
-      .getByRole("button", { name: "Edit details", description: "Edit details", exact: true })
-      .click();
+    await page.getByRole("button", { name: "More model actions", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Edit details", exact: true }).click();
     await page.getByRole("textbox", { name: "Name" }).fill("Saved draft");
     await page.getByRole("button", { name: "Save changes", exact: true }).click();
     await expect(
@@ -990,9 +979,8 @@ test.describe("model detail route", () => {
       });
     });
     await page.goto("/models/1");
-    await page
-      .getByRole("button", { name: "Edit details", description: "Edit details", exact: true })
-      .click();
+    await page.getByRole("button", { name: "More model actions", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Edit details", exact: true }).click();
     await page.getByRole("textbox", { name: "Name" }).fill("My browser draft");
     await page.getByRole("button", { name: "Save changes", exact: true }).click();
 
@@ -1315,6 +1303,37 @@ test.describe("model detail route", () => {
     expect(touchAction).toBe("none");
     expect(previewBox!.height).toBeGreaterThanOrEqual(300);
   });
+
+  for (const mode of ["3D", "G-code"]) {
+    test(`scrolls past the ${mode} preview on a landscape phone`, async ({ page }) => {
+      await page.setViewportSize({ width: 568, height: 320 });
+      if (mode === "G-code") await openToolpath(page);
+      else await page.goto("/models/1");
+      const preview = page.getByRole("region", { name: "Preview", exact: true });
+      const surface = preview.locator("canvas").first();
+      await expect(surface).toBeVisible();
+      const center = async () => {
+        await surface.evaluate((el) => el.scrollIntoView({ block: "center" }));
+        const box = (await surface.boundingBox())!;
+        await page.mouse.move(box.x + box.width / 2, 155);
+        return box.y;
+      };
+      const top = await center();
+      await page.mouse.wheel(0, 180);
+      await expect.poll(async () => (await surface.boundingBox())!.y).toBeLessThan(top - 100);
+      await center();
+      await preview.getByRole("button", { name: "Rotate preview" }).click();
+      await expect(preview.getByRole("button", { name: "Done", exact: true })).toBeVisible();
+      expect(
+        await surface.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          return document.elementFromPoint(box.x + box.width / 2, 155) === el;
+        }),
+      ).toBe(true);
+      await preview.getByRole("button", { name: "Done", exact: true }).click();
+      await expect(preview.getByRole("button", { name: "Rotate preview" })).toBeVisible();
+    });
+  }
 
   test("cached 3D preview clears its loading indicator", async ({ page }) => {
     const modelLink = page.getByRole("link", { name: /skadis_kitchen-roll_screw/ }).first();
@@ -1645,11 +1664,8 @@ test.describe("model detail route", () => {
     await page.getByRole("button", { name: "Prepare print", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Prepare print", exact: true });
     await expect(dialog).toBeVisible();
+    // The only eligible printer is already the destination (#747).
     const destination = dialog.getByRole("button", { name: "Destination", exact: true });
-    await destination.click();
-    const picker = page.getByRole("dialog", { name: "Destination", exact: true });
-    await picker.getByRole("option", { name: /^ender\b/i }).click();
-    await picker.getByRole("button", { name: "Done", exact: true }).click();
     await expect(destination).toContainText("ender");
     await expect(dialog.getByRole("button", { name: "Revision", exact: true })).toBeVisible();
     await expect(dialog.getByRole("checkbox", { name: "Start print immediately" })).toBeVisible();

@@ -20,6 +20,12 @@ which a user experiences as broken hardware, not as a PrintStash bug. So every
 path through `_with_connection` closes, including the ones where the action
 failed and the one where the *close* itself failed.
 
+A start is the one command whose failure must say how far it got. The printer acts
+on it before replying, so a lost reply has to stay `dispatch_outcome_unknown`: a
+plain transport error invites a retry onto an occupied plate. Those tests run the
+real pycentauri request code over a stubbed socket or MQTT publisher, because the
+distinction depends on which exceptions that library raises, and when.
+
 Status codes are the last piece: Elegoo's numbers are firmware-specific and
 undocumented, so the mapping is pinned code by code, with anything unrecognised
 becoming `unknown` rather than a guess.
@@ -28,13 +34,21 @@ becoming `unknown` rather than a guess.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pycentauri.cc2 as cc2_transport
+import pycentauri.client as carbon_transport
 import pytest
+from pycentauri import sdcp
+from pycentauri.cc2 import _cc2_status_to_cc1
 from pycentauri.client import Printer, PrinterError
 from pycentauri.models import Status
+from websockets.exceptions import ConnectionClosedError
 
 import printstash_core.printers.elegoo_centauri as elegoo_module
 from printstash_core.printers.contracts import PrinterClient
@@ -45,6 +59,7 @@ from printstash_core.printers.elegoo_centauri import (
     ElegooCentauriFactory,
     _call_supported_kwargs,
 )
+from printstash_core.printers.history import RunOutcome
 from printstash_core.printers.models import (
     ElegooCentauriConfig,
     OctoPrintConfig,
@@ -67,6 +82,9 @@ PRINTING_ENVELOPE = {
                 "filename": "cube.gcode",
                 "message": "Printing",
                 "print_duration": 120.0,
+                # Always present, so a run ID from an earlier reading never
+                # lingers in a merged snapshot.
+                "run_id": None,
             },
             "virtual_sdcard": {"progress": 0.25},
             "heater_bed": {"temperature": 59.5, "target": 60.0},
@@ -75,6 +93,9 @@ PRINTING_ENVELOPE = {
         }
     }
 }
+
+
+PREPARING_CODES = (1, 10, 11, 15, 16, 17, 19, 20, 21, 22)
 
 
 def _status(code: int = PRINTING_CODE, **overrides: Any) -> Status:
@@ -94,6 +115,10 @@ def _status(code: int = PRINTING_CODE, **overrides: Any) -> Status:
     }
     payload.update(overrides)
     return Status.from_payload(payload)
+
+
+def _start_reply(data: object) -> sdcp.ParsedMessage:
+    return sdcp.parse_message({"Topic": "sdcp/response/mb", "Data": {"Data": data}})
 
 
 class FakeConnection:
@@ -117,6 +142,9 @@ class FakeConnection:
         if not self.enable_control:
             raise PrinterError(f"{action} requires enable_control=True")
 
+    async def wait_for_mainboard(self) -> str:
+        return MAINBOARD_ID
+
     async def status(self) -> Status:
         return self.current_status
 
@@ -130,12 +158,12 @@ class FakeConnection:
         self.calls.append(("upload", (local_path, remote_name)))
         return remote_name or str(local_path)
 
-    async def start_print(self, filename: str) -> dict[str, Any]:
+    async def start_print(self, filename: str) -> sdcp.ParsedMessage:
         """Old pycentauri releases accepted no start options."""
 
         self._require_control("start_print")
         self.calls.append(("start", filename))
-        return {}
+        return _start_reply({"Ack": 0})
 
     async def pause(self) -> dict[str, Any]:
         self._require_control("pause")
@@ -159,10 +187,10 @@ class FakeConnection:
 class ModernConnection(FakeConnection):
     """A pycentauri release whose `start_print` takes the newer options."""
 
-    async def start_print(self, filename: str, **kwargs: Any) -> dict[str, Any]:
+    async def start_print(self, filename: str, **kwargs: Any) -> sdcp.ParsedMessage:
         self._require_control("start_print")
         self.calls.append(("start", (filename, kwargs)))
-        return {}
+        return _start_reply({"Ack": 0})
 
 
 def make_client(
@@ -204,6 +232,114 @@ def recording_client(
     )
 
 
+class CarbonSocket:
+    """The WebSocket under a real pycentauri Carbon client."""
+
+    def __init__(
+        self,
+        respond: Callable[[Printer, dict[str, Any]], None],
+        *,
+        mainboard_id: str | None = MAINBOARD_ID,
+    ) -> None:
+        self.commands: list[int] = []
+        self._respond = respond
+        self.printer = carbon_transport.Printer(
+            HOST, enable_control=True, mainboard_id=mainboard_id
+        )
+        self.printer._ws = self
+
+    async def send(self, text: str) -> None:
+        request = json.loads(text)["Data"]
+        self.commands.append(request["Cmd"])
+        self._respond(self.printer, request)
+
+    async def close(self) -> None:
+        return None
+
+    def client(self) -> ElegooCentauriClient:
+        async def connector(_enable_control: bool) -> Printer:
+            return self.printer
+
+        return ElegooCentauriClient(
+            ElegooCentauriConfig(HOST, "elegoo_centauri_carbon"), connector=connector
+        )
+
+
+class Carbon2Publisher:
+    """The MQTT client under a real pycentauri Carbon 2 client."""
+
+    def __init__(self, *results: object) -> None:
+        self.methods: list[int] = []
+        self._results = list(results)
+        self._printer = cc2_transport.CC2Printer(
+            HOST,
+            enable_control=True,
+            access_code=ACCESS_CODE,
+            serial_number=MAINBOARD_ID,
+        )
+        self._printer._mqtt = self
+
+    def publish(self, _topic: str, body: str, qos: int) -> None:
+        request = json.loads(body)
+        self.methods.append(request["method"])
+        for result in self._results:
+            self._printer._resolve_request(request["id"], result)
+
+    def disconnect(self) -> None:
+        return None
+
+    def loop_stop(self) -> None:
+        return None
+
+    def client(self) -> ElegooCentauriClient:
+        async def connector(_enable_control: bool) -> cc2_transport.CC2Printer:
+            self._printer._loop = asyncio.get_running_loop()
+            return self._printer
+
+        return ElegooCentauriClient(
+            ElegooCentauriConfig(HOST, "elegoo_centauri_carbon_2", ACCESS_CODE),
+            connector=connector,
+        )
+
+
+def _answers(data: object) -> Callable[[Printer, dict[str, Any]], None]:
+    def respond(printer: Printer, request: dict[str, Any]) -> None:
+        printer._handle_frame(
+            json.dumps(
+                {
+                    "Topic": f"sdcp/response/{MAINBOARD_ID}",
+                    "Data": {"RequestID": request["RequestID"], "Data": data},
+                }
+            )
+        )
+
+    return respond
+
+
+def _stays_silent(_printer: Printer, _request: dict[str, Any]) -> None:
+    return None
+
+
+def _loses_the_connection(printer: Printer, _request: dict[str, Any]) -> None:
+    for pending in printer._pending.values():
+        pending.set_exception(PrinterError("connection closed"))
+
+
+def _raises(error: Exception) -> Callable[[Printer, dict[str, Any]], None]:
+    def respond(_printer: Printer, _request: dict[str, Any]) -> None:
+        raise error
+
+    return respond
+
+
+@pytest.fixture
+def short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten pycentauri's reply and mainboard waits; the code path is unchanged."""
+    monkeypatch.setitem(Printer._request.__kwdefaults__, "timeout", 0.01)
+    monkeypatch.setattr(Printer.wait_for_mainboard, "__defaults__", (0.01,))
+    monkeypatch.setattr(cc2_transport, "CONTROL_TIMEOUT_S", 0.01)
+
+
 class TestCallSupportedKwargs:
     @pytest.mark.asyncio
     async def test_passes_a_keyword_the_callable_accepts(self) -> None:
@@ -243,6 +379,29 @@ class TestCallSupportedKwargs:
         # Some C-implemented or wrapped callables have no retrievable signature;
         # refusing to call them would break the client for no benefit.
         assert await _call_supported_kwargs(_uninspectable(), HOST) == HOST
+
+
+class TestFirstGenerationTransport:
+    @pytest.mark.asyncio
+    async def test_waits_less_for_a_push_to_answer_than_to_follow(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """pycentauri asks for the status only after waiting for a push."""
+        periods: list[int] = []
+
+        async def connect(_host: str, **kwargs: Any) -> FakeConnection:
+            periods.append(kwargs["push_period_ms"])
+            return FakeConnection()
+
+        monkeypatch.setattr(elegoo_module.Printer, "connect", connect)
+        client = ElegooCentauriClient(
+            ElegooCentauriConfig(HOST, "elegoo_centauri_carbon")
+        )
+
+        await client.query_status()
+        await client.subscribe_status(_ignore, stop_event=asyncio.Event())
+
+        assert periods == [1000, 5000]
 
 
 class TestSecondGenerationTransport:
@@ -327,6 +486,46 @@ class TestServerInfo:
 
 class TestQueryStatus:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ({}, None),
+            ({"progress": 0}, 0.0),
+            ({"progress": True}, None),
+            ({"progress": 25}, 0.25),
+        ],
+    )
+    async def test_carbon_2_reads_only_reported_progress(
+        self, fields: dict[str, object], expected: float | None
+    ) -> None:
+        publisher = Carbon2Publisher({"machine_status": {"status": 2, **fields}})
+
+        snapshot = await publisher.client().query_snapshot()
+
+        assert snapshot.progress == expected
+        assert publisher.methods == [1002]
+
+    @pytest.mark.asyncio
+    async def test_rejects_malformed_carbon_2_status(self) -> None:
+        publisher = Carbon2Publisher(
+            {"machine_status": {"status": 2, "progress": "bad"}}
+        )
+
+        with pytest.raises(ElegooCentauriError) as error:
+            await publisher.client().query_snapshot()
+
+        assert error.value.code == "provider_invalid_response"
+        assert "bad" not in str(error.value)
+
+    @pytest.mark.asyncio
+    async def test_ignores_boolean_progress_from_the_sdk(self) -> None:
+        status = Status.from_payload({"PrintInfo": {"Progress": True}})
+
+        snapshot = await make_client(FakeConnection(status)).query_snapshot()
+
+        assert snapshot.progress is None
+
+    @pytest.mark.asyncio
     async def test_normalizes_a_status_into_the_shared_envelope(self) -> None:
         assert await make_client().query_status() == PRINTING_ENVELOPE
 
@@ -366,36 +565,93 @@ class TestNormalizeStatus:
         ("code", "state"),
         [
             (0, "standby"),
-            (1, "standby"),
+            (1, "printing"),
             (5, "paused"),
             (6, "paused"),
             (7, "cancelled"),
             (8, "cancelled"),
             (9, "complete"),
-            (10, "standby"),
-            (11, "standby"),
+            (10, "printing"),
+            (11, "printing"),
             (12, "printing"),
             (13, "printing"),
             (14, "error"),
-            (15, "standby"),
-            (16, "standby"),
-            (17, "standby"),
+            (15, "printing"),
+            (16, "printing"),
+            (17, "printing"),
             (18, "printing"),
+            (19, "printing"),
+            (20, "printing"),
+            (21, "printing"),
+            (22, "printing"),
             (27, "paused"),
             (28, "paused"),
             (29, "paused"),
         ],
     )
     def test_translates_every_known_status_code(self, code: int, state: str) -> None:
-        # Elegoo's codes are firmware-specific and undocumented, so each one is
-        # pinned: a terminal code read as `printing` leaves a finished job
-        # running forever and its spool debited.
+        """Codes as Elegoo's own SDK (`elegoo-link`) names them."""
         normalized = ElegooCentauriClient.normalize_status(_status(code))
 
         assert normalized["print_stats"]["state"] == state
 
-    def test_reports_an_unrecognised_code_as_unknown(self) -> None:
-        normalized = ElegooCentauriClient.normalize_status(_status(999))
+    @pytest.mark.parametrize("code", PREPARING_CODES)
+    @pytest.mark.parametrize(
+        ("machine", "state"),
+        [
+            pytest.param([1], "printing", id="printing"),
+            pytest.param([2, 1], "printing", id="printing-during-a-transfer"),
+            pytest.param([], "printing", id="not-reported"),
+            pytest.param([0], "standby", id="idle"),
+            pytest.param([2], "standby", id="receiving-a-file"),
+            pytest.param([5], "busy", id="levelling"),
+            pytest.param([9], "busy", id="homing"),
+            pytest.param([99], "busy", id="undocumented"),
+        ],
+    )
+    def test_reads_a_preparation_code_with_the_machine_state(
+        self, code: int, machine: list[int], state: str
+    ) -> None:
+        """SDCP keeps the last sub-status, so an idle Carbon can still show one."""
+        normalized = ElegooCentauriClient.normalize_status(
+            _status(code, CurrentStatus=machine)
+        )
+
+        assert normalized["print_stats"]["state"] == state
+
+    def test_reports_a_print_that_has_no_step_yet(self) -> None:
+        normalized = ElegooCentauriClient.normalize_status(
+            _status(0, CurrentStatus=[1])
+        )
+
+        assert normalized["print_stats"]["state"] == "printing"
+
+    @pytest.mark.parametrize(
+        ("machine", "step", "state"),
+        [
+            pytest.param(2, 2801, "printing", id="homing-for-a-print"),
+            pytest.param(2, 2901, "printing", id="levelling-for-a-print"),
+            pytest.param(2, 1405, "printing", id="heating-for-a-print"),
+            pytest.param(1, 0, "standby", id="idle"),
+            pytest.param(5, 0, "busy", id="levelling"),
+            pytest.param(6, 0, "busy", id="calibrating-pid"),
+        ],
+    )
+    def test_reads_a_carbon_2_preparation_with_its_own_machine_state(
+        self, machine: int, step: int, state: str
+    ) -> None:
+        """The Carbon 2 numbers its machine states differently: 1 is idle."""
+        payload = _cc2_status_to_cc1(
+            {"machine_status": {"status": machine, "sub_status": step}}
+        )
+
+        normalized = ElegooCentauriClient.normalize_status(Status.from_payload(payload))
+
+        assert normalized["print_stats"]["state"] == state
+
+    @pytest.mark.parametrize("code", [2, 3, 4, 23, 24, 25, 26, 999])
+    def test_reports_an_unrecognised_code_as_unknown(self, code: int) -> None:
+        normalized = ElegooCentauriClient.normalize_status(_status(code))
 
         # A firmware update adding a code must not be silently mapped to a
         # state PrintStash would act on.
@@ -432,16 +688,19 @@ class TestNormalizeStatus:
 
         assert normalized["virtual_sdcard"] == {"progress": progress}
 
+    @pytest.mark.parametrize(
+        "value", [None, "n/a", "NaN", "-inf", float("inf"), True, 10**400]
+    )
     def test_reports_no_progress_when_the_printer_sends_something_unusable(
-        self,
+        self, value: object
     ) -> None:
         class Unusable:
-            progress = "n/a"
+            progress = value
 
         normalized = ElegooCentauriClient.normalize_status(Unusable())
 
         # A progress bar is not worth a crashed poll loop.
-        assert normalized["virtual_sdcard"] == {"progress": 0.0}
+        assert normalized["virtual_sdcard"] == {"progress": None}
 
     def test_reports_no_duration_when_the_printer_sends_no_print_info(self) -> None:
         normalized = ElegooCentauriClient.normalize_status(object())
@@ -514,6 +773,123 @@ class TestStart:
             )
         ]
 
+    @pytest.mark.asyncio
+    async def test_confirms_a_start_the_carbon_acknowledged(self) -> None:
+        socket = CarbonSocket(_answers({"Ack": 0}))
+
+        assert await socket.client().start("cube.gcode") == {"ok": True}
+        assert socket.commands == [int(sdcp.Cmd.START_PRINT)]
+
+    @pytest.mark.asyncio
+    async def test_confirms_a_start_the_carbon_2_acknowledged(self) -> None:
+        publisher = Carbon2Publisher({"error_code": 0})
+
+        assert await publisher.client().start("cube.gcode") == {"ok": True}
+        assert publisher.methods == [1020]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "data",
+        [
+            pytest.param({"Ack": 1}, id="nonzero"),
+            pytest.param({"Ack": False}, id="boolean"),
+            pytest.param({"Ack": "0"}, id="text"),
+            pytest.param({"Ack": None}, id="null"),
+            pytest.param({}, id="missing"),
+            pytest.param(None, id="no-data"),
+        ],
+    )
+    async def test_an_unsatisfactory_carbon_ack_is_uncertain(
+        self, data: object
+    ) -> None:
+        with pytest.raises(ElegooCentauriError) as error:
+            await CarbonSocket(_answers(data)).client().start("cube.gcode")
+
+        assert error.value.code == "dispatch_outcome_unknown"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "respond",
+        [
+            pytest.param(_stays_silent, id="timeout"),
+            pytest.param(_loses_the_connection, id="closed-while-waiting"),
+            pytest.param(
+                _raises(ConnectionClosedError(None, None)), id="closed-while-sending"
+            ),
+            pytest.param(_raises(ConnectionResetError("reset")), id="reset"),
+            pytest.param(
+                _raises(PrinterError("CC2 method 1020 returned error_code=1010")),
+                id="unexpected-transport-message",
+            ),
+        ],
+    )
+    async def test_a_lost_carbon_reply_is_uncertain(
+        self, short_waits, respond: Callable[[Printer, dict[str, Any]], None]
+    ) -> None:
+        socket = CarbonSocket(respond)
+
+        with pytest.raises(ElegooCentauriError) as error:
+            await socket.client().start("cube.gcode")
+
+        assert error.value.code == "dispatch_outcome_unknown"
+        assert str(error.value) == "dispatch_outcome_unknown"
+        assert socket.commands == [int(sdcp.Cmd.START_PRINT)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "results",
+        [
+            pytest.param((), id="timeout"),
+            pytest.param((None,), id="unreadable-reply"),
+            pytest.param(({"error_code": None},), id="null-error-code"),
+            pytest.param(({"error_code": "bad"},), id="malformed-error-code"),
+        ],
+    )
+    async def test_a_lost_carbon_2_reply_is_uncertain(
+        self, short_waits, results: tuple[object, ...]
+    ) -> None:
+        publisher = Carbon2Publisher(*results)
+
+        with pytest.raises(ElegooCentauriError) as error:
+            await publisher.client().start("cube.gcode")
+
+        assert error.value.code == "dispatch_outcome_unknown"
+        assert publisher.methods == [1020]
+
+    @pytest.mark.asyncio
+    async def test_a_carbon_2_refusal_stays_definite(self) -> None:
+        with pytest.raises(ElegooCentauriError, match="error_code=1010") as error:
+            await Carbon2Publisher({"error_code": 1010}).client().start("cube.gcode")
+
+        assert error.value.code == "provider_transport_error"
+
+    @pytest.mark.asyncio
+    async def test_a_mainboard_timeout_is_not_a_lost_start(self, short_waits) -> None:
+        socket = CarbonSocket(_stays_silent, mainboard_id=None)
+
+        with pytest.raises(ElegooCentauriError) as error:
+            await socket.client().start("cube.gcode")
+
+        assert error.value.code == "provider_transport_error"
+        assert socket.commands == []
+
+    @pytest.mark.asyncio
+    async def test_a_refused_connection_is_not_a_lost_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def connect(_host: str, **_kwargs: Any) -> FakeConnection:
+            raise ConnectionRefusedError("refused")
+
+        monkeypatch.setattr(elegoo_module.Printer, "connect", connect)
+        client = ElegooCentauriClient(
+            ElegooCentauriConfig(HOST, "elegoo_centauri_carbon")
+        )
+
+        with pytest.raises(ElegooCentauriError) as error:
+            await client.start("cube.gcode")
+
+        assert error.value.code == "provider_transport_error"
+
 
 class TestPause:
     @pytest.mark.asyncio
@@ -563,6 +939,49 @@ class TestCloseQuietly:
 
 
 class TestSubscribeStatus:
+    @pytest.mark.asyncio
+    async def test_distinguishes_queued_carbon_2_readings(self) -> None:
+        publisher = Carbon2Publisher({"machine_status": {"status": 2}})
+        stop = asyncio.Event()
+        readings: list[float | None] = []
+
+        async def collect(status: dict[str, Any]) -> None:
+            readings.append(status["virtual_sdcard"]["progress"])
+            if len(readings) == 1:
+                publisher._printer._apply_push({"heater_bed": {"temperature": 54}})
+                publisher._printer._apply_push({"machine_status": {"progress": 25}})
+                publisher._printer._apply_push({"machine_status": {"progress": 0}})
+            elif len(readings) == 4:
+                stop.set()
+
+        await publisher.client().subscribe_status(collect, stop_event=stop)
+
+        assert readings == [None, None, 0.25, 0.0]
+
+    @pytest.mark.asyncio
+    async def test_rejects_malformed_carbon_2_stream(self) -> None:
+        publisher = Carbon2Publisher(
+            {"machine_status": {"status": 2, "progress": "bad"}}
+        )
+
+        with pytest.raises(ElegooCentauriError) as error:
+            await publisher.client().subscribe_status(_ignore)
+
+        assert error.value.code == "provider_invalid_response"
+        assert "bad" not in str(error.value)
+
+    @pytest.mark.asyncio
+    async def test_keeps_the_subscribers_own_errors(self) -> None:
+        connection = FakeConnection()
+
+        async def fail(_status: dict[str, Any]) -> None:
+            raise ValueError("subscriber error")
+
+        with pytest.raises(ValueError, match="subscriber error"):
+            await make_client(connection).subscribe_status(fail)
+
+        assert connection.closed is True
+
     @pytest.mark.asyncio
     async def test_delivers_the_watched_status(self) -> None:
         stop = asyncio.Event()
@@ -664,10 +1083,258 @@ class TestSubscribeSnapshots:
         assert [snapshot.state for snapshot in received] == ["paused"]
 
 
+class _ReplyMessage:
+    """What pycentauri's SDCP ``_request`` returns: the parsed inner message."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self.inner = {"Data": data}
+
+
+class HistoryConnection(FakeConnection):
+    """A Carbon answering SDCP 320 (task IDs) and 321 (task details)."""
+
+    def __init__(
+        self,
+        details: list[dict[str, Any]],
+        status: Status | None = None,
+    ) -> None:
+        super().__init__(status or _status(code=0), enable_control=False)
+        self.details = {detail["TaskId"]: detail for detail in details}
+        self.requests: list[tuple[int, dict[str, Any]]] = []
+
+    async def wait_for_mainboard(self) -> str:
+        return MAINBOARD_ID
+
+    async def _request(
+        self, cmd: int, data: dict[str, Any], mainboard_id: str
+    ) -> _ReplyMessage:
+        assert mainboard_id == MAINBOARD_ID
+        self.requests.append((cmd, data))
+        if cmd == 320:
+            # Newest first, as the printer lists them.
+            return _ReplyMessage({"HistoryData": list(reversed(self.details))})
+        if cmd == 321:
+            return _ReplyMessage(
+                {"HistoryDetailList": [self.details[i] for i in data["Id"]]}
+            )
+        raise AssertionError(f"unexpected SDCP command {cmd}")
+
+
+class CC2HistoryConnection(FakeConnection):
+    def __init__(self, tasks: list[dict[str, Any]]) -> None:
+        super().__init__(_status(code=0), enable_control=False)
+        self.tasks = tasks
+        self.methods: list[int] = []
+
+    async def _cc2_request(self, method: int, params: dict[str, Any]) -> dict[str, Any]:
+        self.methods.append(method)
+        return {"history_task_list": self.tasks}
+
+
+def _detail(task_id: str, begin: int, status: int = 1, **extra: Any) -> dict[str, Any]:
+    return {
+        "TaskId": task_id,
+        "TaskName": f"/local/{task_id}.gcode",
+        "BeginTime": begin,
+        "EndTime": begin + 600,
+        "TaskStatus": status,
+        **extra,
+    }
+
+
+class TestPrintHistory:
+    @pytest.mark.asyncio
+    async def test_reads_carbon_tasks_with_their_ids_oldest_first(self) -> None:
+        connection = HistoryConnection(
+            [_detail("a", 1_700_000_000), _detail("b", 1_700_001_000, status=3)]
+        )
+
+        page = await make_client(connection).print_history(since=None, limit=10)
+
+        assert [(run.run_id, run.filename) for run in page.runs] == [
+            ("a", "a.gcode"),
+            ("b", "b.gcode"),
+        ]
+        assert page.runs[0].started_at == datetime.fromtimestamp(1_700_000_000, tz=UTC)
+        assert page.runs[0].total_duration_s == 600
+        # SDCP status 3 is a run stopped before its last layer.
+        assert [run.outcome for run in page.runs] == [
+            RunOutcome.COMPLETED,
+            RunOutcome.CANCELLED,
+        ]
+        assert page.complete is True
+        assert connection.closed is True
+
+    @pytest.mark.asyncio
+    async def test_sends_only_the_specified_history_commands(self) -> None:
+        details = [_detail(f"t{index}", 1_700_000_000 + index) for index in range(45)]
+        connection = HistoryConnection(details)
+
+        await make_client(connection).print_history(since=None, limit=100)
+
+        # An unknown command can crash the printer's daemon: only 320, then
+        # 321 in batches small enough for one reply.
+        assert [cmd for cmd, _data in connection.requests] == [320, 321, 321, 321]
+        assert [len(data["Id"]) for cmd, data in connection.requests if cmd == 321] == [
+            20,
+            20,
+            5,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_reads_nothing_while_the_printer_prints(self) -> None:
+        connection = HistoryConnection(
+            [_detail("a", 1_700_000_000)], status=_status(code=PRINTING_CODE)
+        )
+
+        with pytest.raises(ElegooCentauriError) as raised:
+            await make_client(connection).print_history(since=None, limit=10)
+
+        assert raised.value.code == "provider_busy"
+        assert connection.requests == []
+        assert connection.closed is True
+
+    @pytest.mark.asyncio
+    async def test_skips_tasks_without_an_outcome_or_start(self) -> None:
+        connection = HistoryConnection(
+            [
+                _detail("other", 1_700_000_000, status=0),
+                _detail("nostart", 0),
+                _detail("failed", 1_700_002_000, status=2),
+            ]
+        )
+
+        page = await make_client(connection).print_history(since=None, limit=10)
+
+        assert [(run.run_id, run.outcome) for run in page.runs] == [
+            ("failed", RunOutcome.FAILED)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_full_page_continues_after_the_cursor(self) -> None:
+        connection = HistoryConnection(
+            [_detail(f"t{index}", 1_700_000_000 + index * 100) for index in range(4)]
+        )
+        since = datetime.fromtimestamp(1_700_000_100, tz=UTC)
+
+        page = await make_client(connection).print_history(since=since, limit=1)
+
+        # Strictly after the cursor, and a full page says more may follow.
+        assert [run.run_id for run in page.runs] == ["t2"]
+        assert page.complete is False
+
+    @pytest.mark.asyncio
+    async def test_reads_carbon_2_history_from_method_1036(self) -> None:
+        connection = CC2HistoryConnection(
+            [
+                {
+                    "task_id": "uuid-1",
+                    "task_name": "cube.gcode",
+                    "task_status": 2,
+                    "begin_time": 1_700_000_000,
+                    "end_time": 1_700_000_300,
+                },
+                {"task_id": "uuid-2", "task_name": "cube.gcode", "task_status": 7},
+            ]
+        )
+        client = make_client(
+            connection, model="elegoo_centauri_carbon_2", access_code=ACCESS_CODE
+        )
+
+        page = await client.print_history(since=None, limit=10)
+
+        assert connection.methods == [1036]
+        assert [(run.run_id, run.outcome) for run in page.runs] == [
+            ("uuid-1", RunOutcome.CANCELLED)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_reads_millisecond_times_as_seconds(self) -> None:
+        connection = HistoryConnection([_detail("a", 1_700_000_000_000)])
+
+        page = await make_client(connection).print_history(since=None, limit=10)
+
+        assert page.runs[0].started_at == datetime.fromtimestamp(1_700_000_000, tz=UTC)
+
+    @pytest.mark.asyncio
+    async def test_an_end_before_the_start_is_not_a_run_end(self) -> None:
+        connection = HistoryConnection([_detail("a", 1_700_000_000, EndTime=5)])
+
+        page = await make_client(connection).print_history(since=None, limit=10)
+
+        assert page.runs[0].finished_at is None
+
+    @pytest.mark.asyncio
+    async def test_skips_entries_that_are_not_task_records(self) -> None:
+        class Garbled(HistoryConnection):
+            async def _request(
+                self, cmd: int, data: dict[str, Any], mainboard_id: str
+            ) -> _ReplyMessage:
+                if cmd == 321:
+                    return _ReplyMessage(
+                        {"HistoryDetailList": ["junk", self.details["a"]]}
+                    )
+                return await super()._request(cmd, data, mainboard_id)
+
+        carbon = await make_client(
+            Garbled([_detail("a", 1_700_000_000)])
+        ).print_history(since=None, limit=10)
+        carbon_2 = await make_client(
+            CC2HistoryConnection(
+                [
+                    "junk",
+                    {
+                        "task_id": "u",
+                        "task_name": "cube.gcode",
+                        "task_status": 1,
+                        "begin_time": 1_700_000_000,
+                    },
+                ]  # type: ignore[list-item]
+            ),
+            model="elegoo_centauri_carbon_2",
+            access_code=ACCESS_CODE,
+        ).print_history(since=None, limit=10)
+
+        assert [run.run_id for run in carbon.runs] == ["a"]
+        assert [run.run_id for run in carbon_2.runs] == ["u"]
+
+    @pytest.mark.asyncio
+    async def test_rejects_a_page_of_no_runs(self) -> None:
+        connection = HistoryConnection([])
+
+        with pytest.raises(ValueError, match="positive"):
+            await make_client(connection).print_history(since=None, limit=0)
+
+
+class TestRunIdentity:
+    def test_reports_the_task_id_of_the_current_run(self) -> None:
+        status = _status(
+            PrintInfo={
+                "Status": PRINTING_CODE,
+                "Filename": "cube.gcode",
+                "Progress": 25,
+                "CurrentTicks": 120,
+                "TaskId": "295cb186-daf5-4b84-9668-59a520e4640a",
+            }
+        )
+
+        print_stats = ElegooCentauriClient.normalize_status(status)["print_stats"]
+
+        assert print_stats["run_id"] == "295cb186-daf5-4b84-9668-59a520e4640a"
+
+    def test_an_empty_task_id_is_no_identity(self) -> None:
+        status = _status(
+            PrintInfo={"Status": 0, "Filename": "", "Progress": 0, "TaskId": " "}
+        )
+
+        print_stats = ElegooCentauriClient.normalize_status(status)["print_stats"]
+
+        assert print_stats["run_id"] is None
+
+
 class TestCapabilities:
-    def test_declares_itself_beta(self) -> None:
-        # `docs/provider-support.md` publishes this level and the UI shows it.
-        assert ELEGOO_CENTAURI_CAPABILITIES.support_level == "beta"
+    def test_reads_print_history(self) -> None:
+        assert ELEGOO_CENTAURI_CAPABILITIES.can_import_history
 
     def test_satisfies_the_neutral_printer_protocol(self) -> None:
         client = ElegooCentauriFactory().build(
@@ -910,6 +1577,18 @@ class TestWithConnection:
             await client.pause()
 
         assert connection.closed is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command", ["pause", "resume", "cancel"])
+    async def test_a_lost_reply_to_another_command_is_a_transport_error(
+        self, short_waits, command: str
+    ) -> None:
+        client = CarbonSocket(_stays_silent).client()
+
+        with pytest.raises(ElegooCentauriError) as error:
+            await getattr(client, command)()
+
+        assert error.value.code == "provider_transport_error"
 
 
 class TestWithConnectionErrorPassThrough:

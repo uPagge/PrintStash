@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.modules.library.taxonomy import parse_tag_input
+from tests.factories.library import build_collection, build_tag
 
 
 class TestParseTagInput:
@@ -116,6 +119,171 @@ class TestResolveCollections:
         assert revived is not None
         assert revived.id == cat.id
         assert revived.deleted_at is None
+
+
+class TestCollectionPathsWithSharedSlugs:
+    """A collection path is spelled by slugs in the Library and by names in
+    imports. Neither spelling may merge distinct names that share a slug:
+    every Cyrillic or CJK name slugs to ``model`` (#785)."""
+
+    def test_resolve_keeps_names_that_share_a_slug_apart(self, db_session) -> None:
+        from app.modules.library.taxonomy import resolve_or_create_collection
+
+        first = resolve_or_create_collection(db_session, "Workshop/打印件")
+        second = resolve_or_create_collection(db_session, "Workshop/工具")
+
+        assert first is not None and second is not None
+        assert [(c.name, c.path) for c in (first, second)] == [
+            ("打印件", "workshop/model"),
+            ("工具", "workshop/model-2"),
+        ]
+
+    @pytest.mark.parametrize(
+        "spelling", ["workshop/model-2", "Workshop/工具", "WORKSHOP / 工具"]
+    )
+    def test_find_accepts_either_path_spelling(self, db_session, spelling: str) -> None:
+        from app.modules.library.taxonomy import (
+            find_collection,
+            resolve_or_create_collection,
+        )
+
+        resolve_or_create_collection(db_session, "Workshop/打印件")
+        tools = resolve_or_create_collection(db_session, "Workshop/工具")
+
+        found = find_collection(db_session, spelling)
+
+        assert found is not None and tools is not None
+        assert found.id == tools.id
+
+    def test_find_never_creates_a_missing_segment(self, db_session) -> None:
+        from sqlmodel import func, select
+
+        from app.db.models import Collection
+        from app.modules.library.taxonomy import find_collection
+
+        build_collection(db_session, "Workshop")
+
+        assert find_collection(db_session, "Workshop/工具") is None
+        assert db_session.exec(select(func.count()).select_from(Collection)).one() == 1
+
+    def test_resolve_never_revives_a_trashed_collection_with_another_name(
+        self, db_session
+    ) -> None:
+        from app.modules.library.taxonomy import resolve_or_create_collection
+
+        trashed = build_collection(db_session, "打印件", slug="model", trashed=True)
+
+        tools = resolve_or_create_collection(db_session, "工具")
+
+        assert tools is not None
+        assert (tools.id != trashed.id, tools.path) == (True, "model-2")
+        db_session.refresh(trashed)
+        assert (trashed.name, trashed.deleted_at is not None) == ("打印件", True)
+
+
+class TestConcurrentCreation:
+    """Two imports creating the same new collection or tag at once (benchmark C).
+
+    The other writer commits between this writer's lookup and its insert, so
+    the insert meets the unique index. The loser must adopt the winner's row
+    instead of failing its import.
+    """
+
+    @staticmethod
+    def _commit_first_from_another_session(session, row_for) -> None:
+        from sqlalchemy import event
+
+        from app.db.session import get_session_factory
+
+        @event.listens_for(session, "before_flush", once=True)
+        def _other_writer_wins(*_args) -> None:
+            with get_session_factory().session() as other:
+                row_for(other)
+
+    def test_collection_adopts_the_row_another_writer_created(
+        self, threaded_hub_db
+    ) -> None:
+        from sqlmodel import func, select
+
+        from app.db.models import Collection
+        from app.db.session import get_session_factory
+        from app.modules.library.taxonomy import resolve_or_create_collection
+
+        with get_session_factory().session() as session:
+            self._commit_first_from_another_session(
+                session,
+                lambda other: build_collection(other, "Brackets"),
+            )
+            resolved = resolve_or_create_collection(session, "Brackets")
+
+            assert resolved is not None
+            assert resolved.path == "brackets"
+            count = session.exec(
+                select(func.count()).where(Collection.path == "brackets")
+            ).one()
+            assert count == 1
+
+    def test_collection_in_transaction_adopts_the_row_another_writer_created(
+        self, threaded_hub_db
+    ) -> None:
+        from sqlmodel import func, select
+
+        from app.db.models import Collection
+        from app.db.session import get_session_factory
+        from app.modules.library.taxonomy import (
+            resolve_or_create_collection_in_transaction,
+        )
+
+        with get_session_factory().session() as session:
+            self._commit_first_from_another_session(
+                session,
+                lambda other: build_collection(other, "Brackets"),
+            )
+            resolved = resolve_or_create_collection_in_transaction(session, "Brackets")
+            session.commit()
+
+            assert resolved is not None
+            count = session.exec(
+                select(func.count()).where(Collection.path == "brackets")
+            ).one()
+            assert count == 1
+
+    def test_tag_in_transaction_adopts_the_row_another_writer_created(
+        self, threaded_hub_db
+    ) -> None:
+        from sqlmodel import func, select
+
+        from app.db.models import Tag
+        from app.db.session import get_session_factory
+        from app.modules.library.taxonomy import resolve_or_create_tags_in_transaction
+
+        with get_session_factory().session() as session:
+            self._commit_first_from_another_session(
+                session, lambda other: build_tag(other, "PLA")
+            )
+            resolved = resolve_or_create_tags_in_transaction(session, ["PLA"])
+            session.commit()
+
+            assert [tag.slug for tag in resolved] == ["pla"]
+            count = session.exec(select(func.count()).where(Tag.slug == "pla")).one()
+            assert count == 1
+
+    def test_tag_adopts_the_row_another_writer_created(self, threaded_hub_db) -> None:
+        from sqlmodel import func, select
+
+        from app.db.models import Tag
+        from app.db.session import get_session_factory
+        from app.modules.library.taxonomy import resolve_or_create_tags
+
+        with get_session_factory().session() as session:
+            self._commit_first_from_another_session(
+                session, lambda other: build_tag(other, "PLA")
+            )
+            resolved = resolve_or_create_tags(session, ["PLA"])
+
+            assert [tag.slug for tag in resolved] == ["pla"]
+            count = session.exec(select(func.count()).where(Tag.slug == "pla")).one()
+            assert count == 1
 
 
 class TestResolveCollectionInTransaction:

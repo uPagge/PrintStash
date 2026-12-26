@@ -1,12 +1,14 @@
 /** Library grid resizing, card identity, and right-inspector motion. */
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { useMemo, useRef, useState } from "react";
 import { LibraryItems } from "@/components/library-items";
+import { NATIVE_RENDER_LIMIT } from "@/components/library-items-rendering";
 import { PANE_SETTLED_EVENT } from "@/components/use-collections-pane-motion";
 import { InspectorWillMoveEvent } from "@/components/use-inspector-motion";
 import type { LibraryReadingRenderer } from "@/features/library/reading-position";
+import { LibraryStartupContext, type LibraryStartup } from "@/lib/library-startup-context";
 
 let width = 1000;
 const ITEMS = Array.from({ length: 6 }, (_, index) => index);
@@ -17,8 +19,12 @@ function Grid({
   keepCollectionCardWidth = false,
   singleRow = false,
   layout = "grid",
+  expectedCount,
+  onRenderItem,
 }: {
+  onRenderItem?: (item: number) => void;
   count?: number;
+  expectedCount?: number;
   virtualize?: boolean;
   keepCollectionCardWidth?: boolean;
   singleRow?: boolean;
@@ -34,16 +40,20 @@ function Grid({
         <LibraryItems
           items={count === 6 ? ITEMS : Array.from({ length: count }, (_, index) => index)}
           itemKey={(item) => `item:${item}`}
-          renderItem={(item) => (
-            <a href={`#${item}`} data-library-entry={`item:${item}`}>
-              Card {item}
-            </a>
-          )}
+          renderItem={(item) => {
+            onRenderItem?.(item);
+            return (
+              <a href={`#${item}`} data-library-entry={`item:${item}`}>
+                Card {item}
+              </a>
+            );
+          }}
           scrollRef={scroll}
           readingRenderers={renderers}
           readingId="test"
           layout={layout}
           virtualize={virtualize}
+          expectedCount={expectedCount}
           keepCollectionCardWidth={keepCollectionCardWidth}
           singleRow={singleRow}
         />
@@ -57,6 +67,18 @@ const flights = new Map<string, Keyframe[]>();
 const animate = HTMLElement.prototype.animate;
 
 const grid = () => document.querySelector<HTMLElement>(".library-virtual-row")!;
+
+function mockVirtualRows(rowHeight = () => 320) {
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(900);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      return this.hasAttribute("data-index")
+        ? new DOMRect(0, 0, width, rowHeight())
+        : new DOMRect();
+    },
+  );
+}
 
 function enableCardMotion() {
   const matchMedia = window.matchMedia;
@@ -118,15 +140,104 @@ describe("LibraryItems", () => {
     expect(screen.getByRole("link", { name: "Card 1" })).toHaveFocus();
   });
 
+  it("windows a folder once it holds more than four pages of cards", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+    const view = render(<Grid count={60} virtualize />);
+    expect(document.querySelector("[data-library-renderer=virtual]")).toBeNull();
+    view.rerender(<Grid count={61} virtualize />);
+    expect(document.querySelector("[data-library-renderer=virtual]")).not.toBeNull();
+  });
+
+  it("starts windowed when the whole result will outgrow native rendering", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+    const view = render(<Grid count={24} expectedCount={200} virtualize />);
+    expect(document.querySelector("[data-library-renderer=virtual]")).not.toBeNull();
+    const card = screen.getByText("Card 0").closest("[data-library-key]");
+
+    // Later pages cross the native limit without rebuilding the mounted cards.
+    view.rerender(<Grid count={NATIVE_RENDER_LIMIT + 24} expectedCount={200} virtualize />);
+
+    expect(screen.getByText("Card 0").closest("[data-library-key]")).toBe(card);
+  });
+
+  it("builds only the cards it renders from a long result", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+    const built = new Set<number>();
+    render(<Grid count={2000} virtualize onRenderItem={(item) => built.add(item)} />);
+    const rendered = document.querySelectorAll("[data-library-key]").length;
+    expect(rendered).toBeGreaterThan(0);
+    expect(rendered).toBeLessThan(2000);
+    expect(built.size).toBe(rendered);
+  });
+
+  it("waits for the opened view to show before rendering rows ahead", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+    const startup = (complete: boolean): LibraryStartup => ({
+      complete,
+      canLoad: () => complete,
+      request: () => {},
+      settle: () => {},
+    });
+    const opened = (complete: boolean) => (
+      <LibraryStartupContext.Provider value={startup(complete)}>
+        <Grid count={2000} virtualize />
+      </LibraryStartupContext.Provider>
+    );
+    const view = render(opened(false));
+    const opening = document.querySelectorAll("[data-library-key]").length;
+    expect(opening).toBeGreaterThan(0);
+    view.rerender(opened(true));
+    const shown = document.querySelectorAll("[data-library-key]").length;
+    expect(shown).toBeGreaterThan(opening);
+    expect(shown).toBeLessThan(2000);
+  });
+
+  it("marks a card scrolled under the pointer as passing until the grid is still", () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    render(<Grid />);
+    const scroller = document.querySelector(".library-items")!.parentElement!;
+    const [resting, met, next] = ["Card 0", "Card 1", "Card 2"].map((name) => {
+      const card = screen.getByText(name);
+      card.classList.add("library-model-card");
+      return card;
+    });
+    // A pointer that moves onto a card in a still grid hovers it.
+    fireEvent.pointerOver(resting!);
+    expect(resting).not.toHaveAttribute("data-passing");
+    // The wheel step moves hover before its scroll event arrives. React enters
+    // a card from the pointerout of the element the pointer leaves.
+    fireEvent.wheel(scroller);
+    fireEvent.pointerOut(resting!, { relatedTarget: met });
+    expect(met).toHaveAttribute("data-passing");
+    expect(resting).not.toHaveAttribute("data-passing");
+    act(() => vi.advanceTimersByTime(100));
+    fireEvent.scroll(scroller);
+    fireEvent.pointerOver(next!);
+    act(() => vi.advanceTimersByTime(100));
+    expect(met).toHaveAttribute("data-passing");
+    expect(next).toHaveAttribute("data-passing");
+    act(() => vi.advanceTimersByTime(100));
+    expect(met).not.toHaveAttribute("data-passing");
+    expect(next).not.toHaveAttribute("data-passing");
+  });
+
+  it("keeps a result that fits natively in one native grid", () => {
+    render(<Grid count={24} expectedCount={NATIVE_RENDER_LIMIT} virtualize />);
+    expect(document.querySelector("[data-library-renderer=native]")).not.toBeNull();
+  });
+
   it("retains the focused card across the virtualization threshold", () => {
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
-    const view = render(<Grid count={120} virtualize />);
+    const view = render(<Grid count={NATIVE_RENDER_LIMIT} virtualize />);
     act(() => screen.getByRole("link", { name: "Card 0" }).focus());
     expect(screen.getByRole("link", { name: "Card 0" })).toHaveFocus();
-    view.rerender(<Grid count={144} virtualize />);
+    view.rerender(<Grid count={NATIVE_RENDER_LIMIT + 24} virtualize />);
     expect(document.querySelector("[data-library-renderer=virtual]")).not.toBeNull();
     expect(screen.getByRole("link", { name: "Card 0" })).toHaveFocus();
-    view.rerender(<Grid count={120} virtualize />);
+    view.rerender(<Grid count={NATIVE_RENDER_LIMIT} virtualize />);
     expect(screen.getByRole("link", { name: "Card 0" })).toHaveFocus();
   });
 
@@ -135,7 +246,7 @@ describe("LibraryItems", () => {
     const view = render(
       <>
         <button>Outside</button>
-        <Grid count={120} virtualize />
+        <Grid count={NATIVE_RENDER_LIMIT} virtualize />
       </>,
     );
     act(() => screen.getByRole("link", { name: "Card 0" }).focus());
@@ -143,7 +254,7 @@ describe("LibraryItems", () => {
     view.rerender(
       <>
         <button>Outside</button>
-        <Grid count={144} virtualize />
+        <Grid count={NATIVE_RENDER_LIMIT + 24} virtualize />
       </>,
     );
     expect(screen.getByRole("button", { name: "Outside" })).toHaveFocus();
@@ -161,6 +272,79 @@ describe("LibraryItems", () => {
     });
 
     expect(screen.getByText("Card 5").closest("[data-library-key]")).toBe(card);
+  });
+
+  it("keeps a visible virtual card mounted when it changes rows", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(900);
+    render(<Grid count={2000} virtualize />);
+    const card = screen.getByText("Card 3");
+
+    // Widening the grid moves the fourth card from row two into row one.
+    width = 1250;
+    act(() => window.dispatchEvent(new Event(PANE_SETTLED_EVENT)));
+
+    expect(screen.getByText("Card 3")).toBe(card);
+  });
+
+  it("keeps retained card positions untouched when scrolling the grid", () => {
+    mockVirtualRows();
+    render(<Grid count={2000} virtualize />);
+    const scroller = grid().parentElement!.parentElement!;
+    const retained = screen.getByText("Card 15").closest("[data-library-key]")!;
+    const observer = new MutationObserver(() => {});
+    observer.observe(retained, { attributeFilter: ["style"] });
+
+    scroller.scrollTop = 5 * (320 + 16);
+    fireEvent.scroll(scroller);
+
+    expect(screen.queryByText("Card 0")).toBeNull();
+    expect(screen.getByText("Card 15").closest("[data-library-key]")).toBe(retained);
+    expect(observer.takeRecords()).toHaveLength(0);
+    observer.disconnect();
+  });
+
+  it("keeps the scrolled window mounted while restoring a resized grid", () => {
+    mockVirtualRows();
+    width = 1250;
+    render(<Grid count={2000} virtualize />);
+    const root = grid().parentElement!;
+    const scroller = root.parentElement!;
+    const offset = 30 * (320 + 16) - 10;
+    scroller.getBoundingClientRect = () => new DOMRect(0, 0, width, 900);
+    root.getBoundingClientRect = () => new DOMRect(0, -offset, width, 200000);
+    scroller.scrollTop = offset;
+    fireEvent.scroll(scroller);
+
+    // The reading edge is in the gap above card 120. It moves from row
+    // 30 to row 40 while the preceding overscan row stays in the window.
+    const anchor = screen.getByText("Card 120").closest<HTMLElement>("[data-library-key]")!;
+    anchor.getBoundingClientRect = () => {
+      const row = grid().style.gridTemplateColumns.startsWith("repeat(4,") ? 30 : 40;
+      return new DOMRect(0, row * (320 + 16) - scroller.scrollTop, 300, 320);
+    };
+    const preceding = screen.getByText("Card 108");
+    const last = screen.getByText("Card 128");
+    width = 1000;
+    act(() => window.dispatchEvent(new Event(PANE_SETTLED_EVENT)));
+
+    expect(scroller.scrollTop).toBe(40 * (320 + 16) - 10);
+    expect(screen.getByText("Card 128")).toBe(last);
+    expect(screen.getByText("Card 108")).toBe(preceding);
+    expect(screen.queryByText("Card 90")).toBeNull();
+  });
+
+  it("lays out new tracks from measured rows while the grid is still scrolling", () => {
+    mockVirtualRows(() => (width === 500 ? 480 : 320));
+    render(<Grid count={2000} virtualize />);
+    const root = grid().parentElement!;
+    const scroller = root.parentElement!;
+    scroller.scrollTop = 30 * (320 + 16);
+    fireEvent.scroll(scroller);
+
+    width = 500;
+    act(() => window.dispatchEvent(new Event(PANE_SETTLED_EVENT)));
+
+    expect(root).toHaveStyle({ height: `${2000 * (480 + 16) - 16}px` });
   });
 
   it("keeps Collections tracks fixed while the workspace is moving", () => {
@@ -204,7 +388,7 @@ describe("LibraryItems", () => {
     );
 
     act(() => {
-      window.dispatchEvent(new InspectorWillMoveEvent("closing"));
+      scroller.dispatchEvent(new InspectorWillMoveEvent("closing"));
       width = 1045;
       window.dispatchEvent(new Event(PANE_SETTLED_EVENT));
     });
@@ -226,7 +410,7 @@ describe("LibraryItems", () => {
     );
 
     act(() => {
-      window.dispatchEvent(new InspectorWillMoveEvent("closing"));
+      scroller.dispatchEvent(new InspectorWillMoveEvent("closing"));
       width = 1250;
       window.dispatchEvent(new Event(PANE_SETTLED_EVENT));
     });
@@ -298,6 +482,8 @@ describe("LibraryItems", () => {
         ),
     );
     scroller.scrollTop = 200;
+    // Record the grid's offset in the scroller before the width changes.
+    act(() => window.dispatchEvent(new Event(PANE_SETTLED_EVENT)));
 
     width = 1250;
     act(() => window.dispatchEvent(new Event(PANE_SETTLED_EVENT)));

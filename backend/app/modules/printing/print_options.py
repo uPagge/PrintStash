@@ -1,6 +1,7 @@
 """Rank known-good revisions using the printer's stored compatibility and rates."""
 
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from decimal import Decimal
 from math import isfinite
 
@@ -11,6 +12,7 @@ from app.db.models import (
     ArtifactMaterialRequirement,
     FilamentProfile,
     File,
+    FilePlateMaterialRequirement,
     FileRevisionStatus,
     FileType,
     Metadata,
@@ -18,11 +20,17 @@ from app.db.models import (
 )
 from app.db.scopes import live
 from app.modules.administration import runtime_config
-from app.modules.media.sliced_gcode import is_container, plate_metadata
+from app.modules.derivatives.sliced_reads import plate_metadata
+from app.modules.media.sliced_gcode import is_container
 from app.modules.printing import materials
 from app.modules.printing.costing import cost_profiles, filament_rate_for_job
-from app.modules.printing.printer_provider import capabilities_for_provider
+from app.modules.printing.printer_provider import (
+    CapabilityLookup,
+    capabilities_for_provider,
+    routing_capabilities,
+)
 from app.modules.printing.production_costing import printer_hourly_cost
+from app.schemas.feed_assignments import PlateFilamentRead
 from app.schemas.plates import GcodePlateMetadata
 from app.schemas.print_options import (
     MaterialCostSource,
@@ -36,7 +44,7 @@ from app.schemas.print_options import (
 def _material_estimate(
     metadata: Metadata | GcodePlateMetadata,
     profiles: list[FilamentProfile],
-    requirements: list[ArtifactMaterialRequirement],
+    requirements: Sequence[ArtifactMaterialRequirement | FilePlateMaterialRequirement],
 ) -> tuple[Decimal, MaterialCostSource] | None:
     grams = metadata.filament_weight_g
     if len(requirements) == 1 and grams is not None and isfinite(grams) and grams >= 0:
@@ -54,13 +62,18 @@ def print_options(
     model_id: int,
     printer: Printer,
     *,
+    design_version_id: int | None,
     cost_basis: PrintCostBasis,
     limit: int,
+    plate_index: int | None = None,
+    capabilities: CapabilityLookup = capabilities_for_provider,
 ) -> PrintOptionsRead:
+    """Rank one Design Version's known-good Revisions for *printer*."""
     assert printer.id is not None
     known_good = (
         live(File),
         File.model_id == model_id,
+        File.design_version_id == design_version_id,
         File.file_type == FileType.GCODE,
         File.revision_status == FileRevisionStatus.KNOWN_GOOD,
     )
@@ -74,13 +87,13 @@ def print_options(
         select(ArtifactMaterialRequirement)
         .join(File, col(File.id) == col(ArtifactMaterialRequirement.file_id))
         .where(*known_good)
-        .order_by(ArtifactMaterialRequirement.tool_index)
+        .order_by(col(ArtifactMaterialRequirement.tool_index))
     ):
         requirements[requirement.file_id].append(requirement)
     state = materials.read_material_state(session, printer.id)
     rates = cost_profiles(session)
     hourly = printer_hourly_cost(session, printer)
-    capabilities = capabilities_for_provider(printer.provider)
+    provider = routing_capabilities(capabilities, printer.provider)
     excluded: Counter[PrintOptionExclusion] = Counter()
     options: list[tuple[Decimal, PrintOption]] = []
 
@@ -88,21 +101,34 @@ def print_options(
         assert artifact.id is not None
         artifact_format = declared_print_artifact_format(artifact.original_filename)
         if not (
-            capabilities.can_upload
-            and capabilities.can_start
-            and capabilities.accepts_format(artifact_format)
+            provider is not None
+            and provider.can_upload
+            and provider.can_start
+            and provider.accepts_format(artifact_format)
         ):
             excluded["format_unsupported"] += 1
             continue
-        plate_index = None
+        selected_index = None
+        single_plate = False
         estimate_metadata: Metadata | GcodePlateMetadata | None = metadata
         if is_container(artifact):
             plates = plate_metadata(session, artifact)
+            single_plate = len(plates) == 1
+            if plate_index is not None:
+                plates = [plate for plate in plates if plate.number == plate_index]
             if len(plates) != 1:
                 excluded["plate_selection_required"] += 1
                 continue
-            plate_index, estimate_metadata = plates[0].number, plates[0].metadata
-        needs = requirements[artifact.id]
+            selected_index, estimate_metadata = plates[0].number, plates[0].metadata
+        needs = (
+            requirements[artifact.id]
+            if selected_index is None
+            else materials.material_requirements(session, artifact.id, selected_index)
+        )
+        # A previously enriched single plate may still have its pre-upgrade
+        # requirements on the Artifact until the recipe is regenerated.
+        if not needs and single_plate:
+            needs = requirements[artifact.id]
         nozzle = (
             estimate_metadata.nozzle_diameter_mm
             if estimate_metadata is not None
@@ -146,7 +172,7 @@ def print_options(
                 PrintOption(
                     file_id=artifact.id,
                     filename=artifact.original_filename,
-                    plate_index=plate_index,
+                    plate_index=selected_index,
                     estimated_time_s=seconds,
                     filament_g=estimate_metadata.filament_weight_g,
                     material_source=source,
@@ -156,6 +182,11 @@ def print_options(
                     else None,
                     estimated_cost_per_run=float(round(price, 4)),
                     color_advisories=fit.color_advisories,
+                    filaments=[
+                        PlateFilamentRead.model_validate(row.model_dump())
+                        for row in needs
+                        if isinstance(row, FilePlateMaterialRequirement)
+                    ],
                 ),
             )
         )
@@ -163,6 +194,7 @@ def print_options(
     options.sort(key=lambda row: (row[0], row[1].file_id))
     return PrintOptionsRead(
         model_id=model_id,
+        design_version_id=design_version_id,
         printer_id=printer.id,
         printer_status=printer.status,
         currency=runtime_config.currency(session),

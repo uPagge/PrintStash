@@ -12,7 +12,6 @@ from sqlmodel import Session, select
 from app.core.cancellation import OperationCancelled
 from app.core.errors import OperationError
 from app.db.models import (
-    Collection,
     CollectionRole,
     Document,
     JobState,
@@ -21,6 +20,7 @@ from app.db.models import (
 )
 from app.db.projections import content_changed
 from app.db.scopes import live
+from app.modules.identity import rbac
 from app.modules.library import (
     document_uploads,
     multipart_covers,
@@ -44,15 +44,13 @@ from .batch_session import BatchSession, import_failure_code
 
 
 def _fence(session: Session, ctx: JobContext) -> None:
-    if (
-        jobs.lock_execution(
-            session,
-            ctx.job_id,
-            epoch=ctx.execution_epoch,
-            attempt=ctx.attempt,
-            states=(JobState.RUNNING,),
-        )
-        is None
+    if not jobs.owns_execution(
+        session,
+        ctx.job_id,
+        epoch=ctx.execution_epoch,
+        attempt=ctx.attempt,
+        state=JobState.RUNNING,
+        for_update=True,
     ):
         raise OperationCancelled()
 
@@ -105,16 +103,13 @@ def finalize(
         user = session.get(User, actor_user_id)
         if user is None or not user.is_active:
             raise OperationError("archive_actor_unavailable")
-        path = taxonomy.collection_path_for(collection_path)
-        collection = session.exec(
-            select(Collection).where(Collection.path == path, live(Collection))
-        ).first()
+        collection = taxonomy.find_collection(session, collection_path)
         if collection is None:
             raise OperationError("archive_collection_unavailable")
         collection_id = collection.id
         receipt = _receipt(session, ctx)
         if receipt.get("multipart_model_id") is not None:
-            aggregate = multipart_models.require(
+            aggregate = rbac.require_multipart_model(
                 session, user, receipt["multipart_model_id"], CollectionRole.EDIT
             )
             return _finish_cover(

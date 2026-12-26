@@ -3,9 +3,10 @@ import { useId } from "react";
 import metricBracket from "@/assets/metric-bracket.webp";
 import { SettingsSwitch } from "@/components/settings-card";
 import { SETTINGS_FIELD } from "@/components/settings-controls";
-import { formatCalendarDate, formatDuration, formatNumber } from "@/lib/format";
+import { formatCalendarDate, formatCardDuration, formatNumber } from "@/lib/format";
 import { RevisionStatusBadge } from "@/components/revision-status-badge";
 import "./library-items.css";
+import "./settings-appearance-parts.css";
 import { cn } from "@/lib/utils";
 import { uiText } from "@/lib/locale";
 import { CARD_METRIC_OPTIONS, type CardMetricId, type CardMetrics } from "@/lib/card-metrics";
@@ -14,7 +15,11 @@ type ThemeChoice = "light" | "dark" | "system";
 
 function ThemeLayer({ theme, half = false }: { theme: "light" | "dark"; half?: boolean }) {
   return (
-    <span className="settings-theme-layer" data-theme={theme} data-clip={half ? "half" : undefined}>
+    <span
+      className="settings-theme-layer"
+      data-preview-theme={theme}
+      data-clip={half ? "half" : undefined}
+    >
       <span className="settings-theme-titlebar">
         <i />
         <i />
@@ -32,7 +37,10 @@ function ThemeLayer({ theme, half = false }: { theme: "light" | "dark"; half?: b
   );
 }
 
-/** Theme as three small pictures of the interface, so the choice shows what it does. */
+/**
+ * Theme as three small pictures of the interface, so the choice shows what it does.
+ * Each picture resolves its own theme's roles, whichever theme is in use.
+ */
 export function ThemeTiles({
   value,
   onChange,
@@ -49,7 +57,7 @@ export function ThemeTiles({
     <div
       role="radiogroup"
       aria-label={uiText("Theme")}
-      className="grid grid-cols-[repeat(3,minmax(0,13rem))] gap-4"
+      className="@container/themes grid grid-cols-[repeat(3,minmax(0,13rem))] gap-2 sm:gap-4"
     >
       {tiles.map(({ value: tile, label, Icon }) => {
         const selected = tile === value;
@@ -78,7 +86,7 @@ export function ThemeTiles({
                 <ThemeLayer theme={tile} />
               )}
             </span>
-            <span className="mt-2 flex items-center gap-2 text-sm font-medium">
+            <span className="mt-2 flex items-center gap-1 text-xs font-medium @min-[24rem]/themes:gap-2 @min-[24rem]/themes:text-sm">
               <span
                 aria-hidden
                 className={cn(
@@ -88,7 +96,10 @@ export function ThemeTiles({
               >
                 {selected && <span className="size-2 rounded-full bg-primary" />}
               </span>
-              <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+              <Icon
+                className="hidden size-3.5 shrink-0 text-muted-foreground @min-[24rem]/themes:block"
+                aria-hidden
+              />
               {label}
             </span>
           </button>
@@ -113,7 +124,7 @@ export function CardMetricsEditor({
   const id = useId();
   const sampleValues = {
     layer_height: `${formatNumber(0.2, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} mm`,
-    print_time: formatDuration(84 * 60),
+    print_time: formatCardDuration(84 * 60),
     filament_weight: `${formatNumber(32)} g`,
     material: "PLA",
     slicer: "OrcaSlicer",

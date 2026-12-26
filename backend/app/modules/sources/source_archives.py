@@ -1,6 +1,7 @@
 """Archive files a Library source holds, listed in their folders for download.
 
-A scan of a source whose ``archive_mode`` is ``list`` records each archive
+A scan of a source whose ``archive_mode`` is ``list`` (or ``index``, which
+also indexes the models inside: ``archived_models``) records each archive
 file it sees (ZIP, 7z, RAR and tar, by name) as a ``SourceArchive`` and
 removes the row once a completed scan no longer sees it. Nothing is opened,
 extracted, hashed or copied into the Vault: a download streams the source's
@@ -18,7 +19,7 @@ import os
 import secrets
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import batched
@@ -39,6 +40,7 @@ from app.db.models import (
     SourceArchive,
     User,
 )
+from app.db.stored_ids import stored_id
 from app.modules.identity import rbac
 from app.modules.ingestion.archive_formats import ArchiveFormat, named_format
 
@@ -125,7 +127,7 @@ def _record_batch(
         if row is None:
             session.add(
                 SourceArchive(
-                    library_id=int(library.id),  # type: ignore[arg-type]
+                    library_id=stored_id(library),
                     source_key=sighting.source_key,
                     collection_id=collection_id,
                     name=sighting.name,
@@ -182,17 +184,15 @@ def forget_absent(
         if present is None or key not in present
     ]
     for batch in batched(absent, _BATCH, strict=False):
-        session.exec(  # type: ignore[call-overload]
-            delete(SourceArchive).where(col(SourceArchive.id).in_(batch))
-        )
+        session.exec(delete(SourceArchive).where(col(SourceArchive.id).in_(batch)))
     session.commit()
     return len(absent)
 
 
 def clear_library(session: Session, library_id: int) -> None:
     """Drop every listed archive of a source (it stopped listing them)."""
-    session.exec(  # type: ignore[call-overload]
-        delete(SourceArchive).where(SourceArchive.library_id == library_id)
+    session.exec(
+        delete(SourceArchive).where(col(SourceArchive.library_id) == library_id)
     )
 
 
@@ -227,10 +227,12 @@ def _listing_scope():
     """Rows of sources that currently list archives."""
     return (
         select(SourceArchive, ExternalLibrary.name)
-        .join(ExternalLibrary, ExternalLibrary.id == SourceArchive.library_id)
+        .join(ExternalLibrary, col(ExternalLibrary.id) == SourceArchive.library_id)
         .where(
             ExternalLibrary.enabled,
-            ExternalLibrary.archive_mode == ExternalLibraryArchiveMode.LIST,
+            col(ExternalLibrary.archive_mode).in_(
+                (ExternalLibraryArchiveMode.LIST, ExternalLibraryArchiveMode.INDEX)
+            ),
         )
     )
 
@@ -296,20 +298,20 @@ def _changed() -> OperationError:
 
 
 @contextmanager
-def _open_mounted(
-    library: ExternalLibrary, archive: SourceArchive
-) -> Iterator[BinaryIO]:
-    """Open a mounted archive from the source root without following links."""
-    try:
-        assert_source_root(library)
-    except ExternalRootBindingError as exc:
-        raise OperationError(
-            "library_source_unavailable", kind=ErrorKind.UNAVAILABLE
-        ) from exc
+def open_mounted(library: ExternalLibrary, source_key: str) -> Iterator[BinaryIO]:
+    """Open a regular file of a mounted source without following any link.
+
+    Each folder is opened from the source root's descriptor with
+    ``O_NOFOLLOW``, so a folder or the file swapped for a link is refused
+    rather than followed out of the source. Raises ``ExternalRootBindingError``
+    when the root is unusable and ``FileNotFoundError`` when the file is gone,
+    renamed, or not a regular file.
+    """
+    assert_source_root(library)
     root = Path(library.root_path).expanduser().resolve(strict=False)
-    parts = PurePosixPath(archive.source_key).parts
+    parts = PurePosixPath(source_key).parts
     if not parts or any(part in {"", ".", ".."} for part in parts):
-        raise ValueError(f"source archive {archive.id} has an unsafe key")
+        raise ValueError(f"source key {source_key!r} is unsafe")
     try:
         directory = os.open(root, _DIRECTORY_FLAGS)
         try:
@@ -325,12 +327,29 @@ def _open_mounted(
         finally:
             os.close(directory)
     except OSError as exc:
-        # Gone, renamed, or a folder or the archive swapped for a link.
-        raise _missing() from exc
+        # Gone, renamed, or a folder or the file swapped for a link.
+        raise FileNotFoundError(source_key) from exc
     with os.fdopen(fd, "rb") as reader:
+        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+            raise FileNotFoundError(source_key)
+        yield reader
+
+
+@contextmanager
+def _open_mounted(
+    library: ExternalLibrary, archive: SourceArchive
+) -> Iterator[BinaryIO]:
+    """Open a mounted archive still at the size and mtime its scan recorded."""
+    with ExitStack() as stack:
+        try:
+            reader = stack.enter_context(open_mounted(library, archive.source_key))
+        except ExternalRootBindingError as exc:
+            raise OperationError(
+                "library_source_unavailable", kind=ErrorKind.UNAVAILABLE
+            ) from exc
+        except FileNotFoundError as exc:
+            raise _missing() from exc
         info = os.fstat(reader.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise _missing()
         if info.st_size != archive.size_bytes or (
             archive.source_mtime is not None
             and abs(info.st_mtime - archive.source_mtime) > MTIME_TOLERANCE_S

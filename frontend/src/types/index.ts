@@ -15,6 +15,12 @@ export type {
   MetadataRead,
   FileRead,
   TrashedSourceFileRead,
+  DesignVersionOrigin,
+  DesignVersionPage,
+  DesignVersionParentRead,
+  DesignVersionPreflightRead,
+  DesignVersionRead,
+  DesignVersionUpdate,
   FileRevisionStatus,
   CollectionRole,
   FileRevisionUpdate,
@@ -31,8 +37,10 @@ export type {
   ModelSort,
   OutlinerModelRead,
   ListModelPageParams,
+  TrashedCollectionRead,
   TrashedModelRead,
   TrashPurgeRead,
+  CollectionTrashPurgeRead,
   StorageCleanupStatus,
   ModelBatchFailure,
   ModelBatchResult,
@@ -57,6 +65,7 @@ export type {
   DerivativeRead,
   FilePlate,
   FilePlates,
+  PlatePlacementIssue,
   PlateRegion,
   WorkLane,
   WorkDefinition,
@@ -90,6 +99,7 @@ export type {
   CollectionCreate,
   TagCreate,
   CollectionLookupRead,
+  CollectionReadmeRead,
   CollectionNodeRead,
   CollectionPage,
   CollectionCover,
@@ -113,6 +123,7 @@ export type {
   StorageHealthRead,
   StorageRootRole,
   StorageRootEnrollmentRead,
+  StorageWriteState,
 } from "./config";
 
 export type {
@@ -136,6 +147,7 @@ export type {
   CompatibilityVerdict,
   PrinterRole,
   PrinterAccess,
+  CameraRole,
   PrinterPermissionRead,
   PrinterRead,
   PrinterFileRead,
@@ -149,6 +161,9 @@ export type {
   PrinterSnapshot,
   PrinterStatusResponse,
   FleetPrinterTelemetry,
+  FleetPrinterPower,
+  FleetSpoolLevel,
+  FleetSpoolLevels,
   FleetSummary,
   QueueJobCreate,
   QueueJobUpdate,
@@ -165,6 +180,12 @@ export type {
 } from "./printers";
 
 export type {
+  CollectionGrantCreate,
+  CollectionGrantPage,
+  CollectionGrantRead,
+  UserAccessCounts,
+  UserAccessOverview,
+  UserPrinterAccess,
   AuthProvidersRead,
   ApiKeyAccess,
   ApiKeyOptions,
@@ -225,9 +246,22 @@ export type {
   NotificationChannelUpdate,
   NotificationTestResult,
   NotificationDelivery,
+  NotificationFailure,
 } from "./notifications";
 
-export type { SpoolmanStatus, SpoolmanUpdate, SpoolmanTestResult, SpoolRead } from "./spoolman";
+export type {
+  SpoolmanFailure,
+  SpoolmanStatus,
+  SpoolmanUpdate,
+  SpoolmanTestResult,
+  SpoolRead,
+} from "./spoolman";
+export type {
+  PlannedSpoolRead,
+  PlannedSpoolWrite,
+  PrintJobSpoolsRead,
+  ReportedSpoolRead,
+} from "./print-spools";
 
 export type {
   VaultAuditFinding,
@@ -263,10 +297,6 @@ export type {
   BrowserDevicePatch,
   BrowserDeviceRead,
   BrowserPairingCreateRead,
-  CaptureProvider,
-  CultsConnectRequest,
-  OAuthAuthorizeRead,
-  ProviderConnectionRead,
-} from "./provider-connections";
+} from "./browser-pairings";
 
 export type { TrashedMultipartModelRead, MultipartTrashPurgeRead } from "./multipart-models";

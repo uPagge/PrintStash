@@ -3,7 +3,8 @@
 import { PrintInsights } from "@/components/print-insights";
 import { uiText } from "@/lib/locale";
 import { useUiLocale } from "@/lib/i18n";
-import { formatNumber } from "@/lib/format";
+import { formatMoney } from "@/lib/currency";
+import { formatNumber, parseDecimalInput } from "@/lib/format";
 import { useSearchParams } from "@/lib/navigation";
 import { Link } from "@/lib/link";
 
@@ -17,6 +18,7 @@ import {
 } from "@/lib/queries/profiles";
 import { getSessionVersion } from "@/lib/session-transport";
 import { ApiError, parseApiError, userMessage } from "@/lib/errors";
+import { spoolmanErrorMessage } from "@/lib/spoolman-failures";
 import { captureEditingBase } from "@/lib/api/editing";
 import {
   FilamentProfileRead,
@@ -56,7 +58,7 @@ import {
 } from "@/lib/printer-expenses";
 import { PrinterExpenseFields } from "@/components/printer-expense-fields";
 import { PrinterProfileFields } from "@/components/printer-profile-fields";
-import { PricingTemplatesPanel } from "@/components/pricing-templates";
+import { PricingPanel } from "@/components/pricing/pricing-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -178,8 +180,7 @@ type DeletePresetTarget = {
 
 function parseOptionalNumber(value: string): number | null {
   if (!value.trim()) return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : Number.NaN;
+  return parseDecimalInput(value) ?? Number.NaN;
 }
 
 function formatCost(value: number | null): string {
@@ -381,13 +382,21 @@ function ProfileRow({
   const [editorMode, setEditorMode] = useState<"profile" | "costs" | null>(null);
   const editing = editorMode !== null;
   const detailsRef = useRef<HTMLDivElement>(null);
-  function toggleDetails() {
+  function toggleDetails(event: React.MouseEvent<HTMLButtonElement>) {
     if (!selected) onSelect();
+    // In a single column the selected preset follows the entire list.
+    if (
+      detailsHost &&
+      detailsHost.getBoundingClientRect().top > event.currentTarget.getBoundingClientRect().bottom
+    ) {
+      detailsHost.focus({ preventScroll: true });
+      detailsHost.scrollIntoView({ block: "start" });
+    }
   }
   const details = selected ? (
     <div ref={detailsRef} className="min-w-0 space-y-5 p-5 sm:p-6">
       <header className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex min-w-0 flex-1 items-start gap-3">
+        <div className="flex min-w-0 flex-1 basis-36 items-start gap-3">
           <div className="grid size-10 shrink-0 place-items-center rounded-md bg-foreground/10 text-foreground">
             <Icon className="size-5" aria-hidden="true" />
           </div>
@@ -550,18 +559,9 @@ function ProfileFacts({
   );
 }
 
-function formatProfileRate(
-  value: number | null,
-  currency: string | null,
-  maximumFractionDigits = 4,
-): string | null {
-  if (value === null) return null;
-  const options: Intl.NumberFormatOptions = { maximumFractionDigits };
-  if (currency) {
-    options.style = "currency";
-    options.currency = currency;
-  }
-  return formatNumber(value, options);
+/** A price per kilogram is an amount; per-hour machine rates keep rate precision. */
+function formatProfileRate(value: number | null, currency: string | null, rate = true) {
+  return value === null ? null : formatMoney(value, currency, { rate });
 }
 
 export function FilamentProfilesCard() {
@@ -768,8 +768,9 @@ export function FilamentProfilesCard() {
       toast.success(uiText('Filament preset "{value1}" saved', { value1: String(trimmedName) }));
     } catch (e) {
       if (getSessionVersion() !== session) return;
-      setError(userMessage(e));
-      toast.error(e);
+      const message = spoolmanErrorMessage(e);
+      setError(message);
+      toast.error(message);
     }
   }
 
@@ -831,8 +832,9 @@ export function FilamentProfilesCard() {
       );
     } catch (e) {
       if (getSessionVersion() !== session) return;
-      setError(userMessage(e));
-      toast.error(e);
+      const message = spoolmanErrorMessage(e);
+      setError(message);
+      toast.error(message);
     } finally {
       if (getSessionVersion() === session) setSyncing(false);
     }
@@ -971,8 +973,9 @@ export function FilamentProfilesCard() {
       setDeleteTarget(null);
     } catch (e) {
       if (getSessionVersion() !== session) return;
-      setError(userMessage(e));
-      toast.error(e);
+      const message = spoolmanErrorMessage(e);
+      setError(message);
+      toast.error(message);
     } finally {
       if (getSessionVersion() === session) setDeleteBusy(false);
     }
@@ -1013,8 +1016,9 @@ export function FilamentProfilesCard() {
       toast.success(uiText('Printer preset "{value1}" saved', { value1: String(trimmedName) }));
     } catch (e) {
       if (getSessionVersion() !== session) return;
-      setError(userMessage(e));
-      toast.error(e);
+      const message = spoolmanErrorMessage(e);
+      setError(message);
+      toast.error(message);
     }
   }
 
@@ -1111,16 +1115,16 @@ export function FilamentProfilesCard() {
     }
   }
 
-  const tabClass =
-    "flex h-7.5 items-center gap-1.5 rounded-md px-3 text-sm font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
-
+  const actionSize =
+    "@max-[56rem]/page:min-h-11 @max-[32rem]/page:flex-auto @max-[32rem]/page:gap-1 @max-[32rem]/page:px-1.5";
   const profileActions = (
-    <div className="flex items-center justify-end gap-2">
+    <div className="flex flex-wrap items-center gap-2 @min-[56rem]/page:col-start-2 @min-[56rem]/page:row-start-1">
       {activeTab === "filaments" && (
         <Button
           type="button"
           variant="outline"
           size="sm"
+          className={actionSize}
           onClick={handleSyncSpoolman}
           loading={syncing}
           disabled={!auth.isAuthenticated || activeDenied || !spoolmanEnabled}
@@ -1131,6 +1135,7 @@ export function FilamentProfilesCard() {
       )}
       <Button
         ref={newPresetButton}
+        className={actionSize}
         type="button"
         size="sm"
         disabled={!auth.isAuthenticated || activeDenied}
@@ -1156,11 +1161,53 @@ export function FilamentProfilesCard() {
   return (
     <Localized>
       <div className="space-y-5">
-        <PageHeader
-          title={translateUiText(locale, "Profiles")}
-          description={translateUiText(locale, "profiles.description")}
-          actions={activeTab === "pricing" ? undefined : profileActions}
-        />
+        <div className="grid gap-3 @min-[56rem]/page:grid-cols-[minmax(0,1fr)_auto] @min-[56rem]/page:items-start @min-[56rem]/page:gap-5">
+          <PageHeader
+            title={translateUiText(locale, "Profiles")}
+            description={translateUiText(locale, "profiles.description")}
+          />
+          <div className="min-w-0 @min-[56rem]/page:col-span-2">
+            <TabBar
+              tabs={[
+                {
+                  key: "filaments",
+                  label: (
+                    <>
+                      {translateUiText(locale, "Filaments")}{" "}
+                      <Badge
+                        variant="secondary"
+                        className="rounded-full border-0 bg-foreground/10 px-1.5 font-mono text-xs text-foreground/82"
+                      >
+                        {filaments.length}
+                      </Badge>
+                    </>
+                  ),
+                },
+                {
+                  key: "printers",
+                  label: (
+                    <>
+                      {translateUiText(locale, "Printers")}{" "}
+                      <Badge
+                        variant="secondary"
+                        className="rounded-full border-0 bg-foreground/10 px-1.5 font-mono text-xs text-foreground/82"
+                      >
+                        {printers.length}
+                      </Badge>
+                    </>
+                  ),
+                },
+                { key: "pricing", label: uiText("Pricing") },
+              ]}
+              active={activeTab}
+              onChange={setActiveTab}
+              variant="framed"
+              className="@max-[23rem]/page:w-full"
+              tabClassName="@max-[23rem]/page:flex-1 @max-[23rem]/page:flex-col @max-[23rem]/page:gap-0.5 @max-[23rem]/page:px-1 @max-[23rem]/page:py-1"
+            />
+          </div>
+          {activeTab !== "pricing" && profileActions}
+        </div>
         <ConfirmModal
           open={
             deleteTarget !== null &&
@@ -1200,49 +1247,8 @@ export function FilamentProfilesCard() {
         )}
 
         <div className="space-y-3">
-          <div>
-            <TabBar
-              tabs={[
-                {
-                  key: "filaments",
-                  label: (
-                    <>
-                      {translateUiText(locale, "Filaments")}{" "}
-                      <Badge
-                        variant="secondary"
-                        className="rounded-full border-0 bg-foreground/10 px-1.5 font-mono text-xs text-foreground/82"
-                      >
-                        {filaments.length}
-                      </Badge>
-                    </>
-                  ),
-                },
-                {
-                  key: "printers",
-                  label: (
-                    <>
-                      {translateUiText(locale, "Printers")}{" "}
-                      <Badge
-                        variant="secondary"
-                        className="rounded-full border-0 bg-foreground/10 px-1.5 font-mono text-xs text-foreground/82"
-                      >
-                        {printers.length}
-                      </Badge>
-                    </>
-                  ),
-                },
-                { key: "pricing", label: uiText("Pricing templates") },
-              ]}
-              active={activeTab}
-              onChange={setActiveTab}
-              showIndicator={false}
-              className="w-fit max-w-full gap-0.5 rounded-lg border border-border bg-card p-0.75"
-              tabClassName={tabClass}
-              activeTabClassName="bg-accent text-accent-foreground"
-            />
-          </div>
           {activeTab === "pricing" ? (
-            auth.isAuthenticated && <PricingTemplatesPanel admin={user?.is_superuser === true} />
+            auth.isAuthenticated && <PricingPanel admin={user?.is_superuser === true} />
           ) : activeDenied ? null : activeTab === "filaments" ? (
             <section aria-labelledby="filament-presets-heading">
               <h2 id="filament-presets-heading" className="sr-only">
@@ -1392,7 +1398,7 @@ export function FilamentProfilesCard() {
                   className="py-12"
                 />
               ) : (
-                <div className="grid min-w-0 items-start gap-3 md:grid-cols-[minmax(15rem,1fr)_minmax(0,2fr)]">
+                <div className="grid min-w-0 items-start gap-3 @min-[41rem]/page:grid-cols-[minmax(15rem,1fr)_minmax(0,2fr)]">
                   <div className="space-y-1 rounded-lg border border-border bg-card p-2">
                     {filaments.map((profile) => {
                       const review = filamentReviews[profile.id];
@@ -1412,7 +1418,7 @@ export function FilamentProfilesCard() {
                           notes={profile.notes}
                           rate={{
                             label: uiText("Cost per kg"),
-                            value: formatProfileRate(profile.cost_per_kg, currency, 2),
+                            value: formatProfileRate(profile.cost_per_kg, currency, false),
                             canConfigure: false,
                           }}
                           summary={[
@@ -1625,6 +1631,7 @@ export function FilamentProfilesCard() {
                   </div>
                   <aside
                     className="min-w-0 rounded-lg border border-border bg-card"
+                    tabIndex={-1}
                     ref={setDetailsHost}
                   />
                 </div>
@@ -1745,7 +1752,7 @@ export function FilamentProfilesCard() {
                   className="py-12"
                 />
               ) : (
-                <div className="grid min-w-0 items-start gap-3 md:grid-cols-[minmax(15rem,1fr)_minmax(0,2fr)]">
+                <div className="grid min-w-0 items-start gap-3 @min-[41rem]/page:grid-cols-[minmax(15rem,1fr)_minmax(0,2fr)]">
                   <div className="space-y-1 rounded-lg border border-border bg-card p-2">
                     {printers.map((profile) => {
                       const review = printerReviews[profile.id];
@@ -1960,6 +1967,7 @@ export function FilamentProfilesCard() {
                   </div>
                   <aside
                     className="min-w-0 rounded-lg border border-border bg-card"
+                    tabIndex={-1}
                     ref={setDetailsHost}
                   />
                 </div>

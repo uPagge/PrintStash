@@ -16,6 +16,7 @@ from sqlalchemy import (
 )
 from sqlmodel import Field
 
+from app.core.telemetry_sampling import TelemetryInterval
 from app.core.time import utcnow
 from app.db.encrypted import EncryptedText
 from app.db.enum_columns import EnumText, enum_check
@@ -46,6 +47,7 @@ class SystemConfig(SQLModel, table=True):
     __table_args__ = (
         enum_check("preview_look", PreviewLook),
         enum_check("model_thumbnail_supersample", ThumbnailSupersample),
+        enum_check("analytics_telemetry_interval", TelemetryInterval),
     )
 
     id: Optional[int] = Field(default=1, primary_key=True)
@@ -61,6 +63,12 @@ class SystemConfig(SQLModel, table=True):
     )
 
     spoolman_edit_version: int = Field(
+        default=1, sa_column=Column(BigInteger, nullable=False, server_default="1")
+    )
+
+    # Connection identity for a selected inventory spool. Write consent and
+    # repeated saves do not change the inventory the operator selected.
+    spoolman_target_version: int = Field(
         default=1, sa_column=Column(BigInteger, nullable=False, server_default="1")
     )
 
@@ -128,6 +136,9 @@ class SystemConfig(SQLModel, table=True):
     oidc_redirect_uri: Optional[str] = Field(default=None, max_length=1024)
     oidc_allow_insecure_http: Optional[bool] = None
 
+    mcp_enabled: Optional[bool] = None
+    mcp_public_url: Optional[str] = Field(default=None, max_length=512)
+
     # S3 / R2 settings
     s3_bucket: Optional[str] = Field(default=None, max_length=256)
     s3_endpoint_url: Optional[str] = Field(default=None, max_length=512)
@@ -161,6 +172,13 @@ class SystemConfig(SQLModel, table=True):
     storage_min_free_bytes: Optional[int] = Field(default=None)
     trash_retention_days: Optional[int] = Field(default=None)
     analytics_telemetry_retention: str | None = Field(default=None, max_length=8)
+    # Printer telemetry sampling chosen in setup or Settings. Null keeps
+    # VAULT_ANALYTICS_TELEMETRY_ENABLED / VAULT_ANALYTICS_TELEMETRY_INTERVAL.
+    analytics_telemetry_enabled: Optional[bool] = None
+    analytics_telemetry_interval: Optional[TelemetryInterval] = Field(
+        default=None,
+        sa_column=Column(EnumText(TelemetryInterval), nullable=True),
+    )
 
     # Backup S3 destination (separate from vault S3 — allows local vault + cloud backups)
     backup_s3_bucket: Optional[str] = Field(default=None, max_length=256)
@@ -237,18 +255,9 @@ class SystemConfig(SQLModel, table=True):
     spoolman_api_key: Optional[str] = Field(
         default=None, sa_column=Column(EncryptedText(), nullable=True)
     )
-    # Whether PrintStash writes consumption back to Spoolman on measured-print
-    # completion. Off by default: enabling Spoolman only turns on write-back for
-    # providers that report measured consumption (currently Moonraker); leaving
-    # it off by default avoids implying write-back for providers that can never
-    # report it. The write path also skips at runtime when Moonraker's native
-    # Spoolman hook is decrementing the active spool (see spoolman_write_force)
-    # so a print is never counted twice.
+    # Explicit opt-in. A completed print also needs affirmative ownership evidence.
     spoolman_write_enabled: bool = Field(default=False)
-    # Override the native-hook double-count guard: when True, PrintStash writes
-    # consumption back even if Spoolman reports an active spool (use only after
-    # disabling Moonraker's own Spoolman decrement). Off by default so the guard
-    # protects users who never open the settings card.
+    # Legacy value retained for upgrade compatibility. It confers no authority.
     spoolman_write_force: bool = Field(default=False)
 
     # MakerWorld session token (a Bambu account JWT) obtained via the in-app

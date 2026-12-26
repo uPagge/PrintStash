@@ -36,6 +36,8 @@ function aModel(over: Partial<ModelRead> = {}): ModelRead {
     files: [],
     starred: false,
     derivatives_revision: "0",
+    active_design_version_id: 1,
+    design_version_count: 1,
     ...over,
   };
 }
@@ -133,7 +135,9 @@ describe("ModelDetailClientView", () => {
     expect(screen.getByText("Benchy")).toBeVisible();
     const title = await screen.findByRole("heading", { name: "Couldn’t load this model" });
     const alert = within(title.closest('[role="alert"]')!);
-    expect(alert.getByText("The server had a problem. Try again in a moment.")).toBeVisible();
+    expect(
+      alert.getByText("The server had a problem. Try again in a moment. Error: boom"),
+    ).toBeVisible();
   });
 
   it("confines a background Model failure to the Preview region", async () => {
@@ -257,7 +261,9 @@ describe("ModelDetailClientView", () => {
       renderView({ routes: { "GET /api/v1/models/1": json({ detail: "boom" }, 500) } });
 
       const alert = within(await screen.findByRole("alert", { name: "Couldn’t load this model" }));
-      expect(alert.getByText("The server had a problem. Try again in a moment.")).toBeVisible();
+      expect(
+        alert.getByText("The server had a problem. Try again in a moment. Error: boom"),
+      ).toBeVisible();
     });
   });
 });

@@ -1,10 +1,12 @@
 "use client";
+import { versionFiles } from "@/features/library/version-files";
 
-import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { ArrowUpRight, Box, Download, Loader2, MoreHorizontal } from "lucide-react";
+import { Suspense, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowUpRight, Box, Download, Loader2 } from "lucide-react";
 import { Printer3D } from "@/components/ui/printer-3d";
 import { modelPrinterFilesOptions, useModelDetail } from "@/features/library/model-detail";
+import { libraryWrite, savedEntry } from "@/lib/library-changes";
 import { downloadAuthenticatedFile, getAssetUrl, getModel, updateModel } from "@/lib/api";
 import { getSessionVersion, requireSessionVersion } from "@/lib/session-transport";
 import { useAuth } from "@/lib/auth-context";
@@ -18,10 +20,9 @@ import {
   formatGrams,
   formatNumber,
 } from "@/lib/format";
-import { ApiError, userMessage } from "@/lib/errors";
-import { isTypingTarget, keyboardOverlayOpen } from "@/lib/keyboard-commands";
+import { ApiError, isUnknownOutcome, userMessage } from "@/lib/errors";
+import { dismissPreviewAction, isTypingTarget, keyboardOverlayOpen } from "@/lib/keyboard-commands";
 import { toast } from "@/lib/toast";
-import { DropdownMenu } from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
 import { MarkdownView } from "@/components/markdown-view";
 import { TabBar } from "@/components/ui/tabs";
@@ -32,17 +33,14 @@ import {
   useMeshGeometryMeasurement,
 } from "@/components/model-detail/use-mesh-geometry-facts";
 import { InspectorPreviewImages } from "@/components/model-preview";
-import { coverImageKind, NO_PREVIEWS, publishedViews } from "@/types/previews";
+import { NO_PREVIEWS } from "@/types/previews";
+import { STLViewer } from "@/components/stl-viewer-preload";
+import { hasPreviewImages, inspectorMeshFiles, opensOnImages } from "./inspector-preview-source";
 import { normalizeRecommendedGcodeFiles } from "@/components/model-detail/presentation";
 import { useRevisionUpdater } from "@/components/model-detail/use-revision-updater";
 import type { FileRead, MetadataRead, ModelRead } from "@/types";
 
-const STLViewer = lazy(() =>
-  import("@/components/stl-viewer").then((m) => ({ default: m.STLViewer })),
-);
 type PreviewMode = "model" | "images";
-
-const meshTypes = new Set(["stl", "3mf", "obj", "step", "glb", "gltf", "ply", "3dm", "fbx"]);
 
 const sectionAction = "px-0 text-muted-foreground hover:bg-transparent hover:text-foreground";
 const descriptionText = "text-field leading-5 text-muted-foreground";
@@ -65,6 +63,7 @@ export function InspectorContent({
   widthHandle: React.ReactNode;
 }) {
   useUiLocale();
+  const client = useQueryClient();
   const { user } = useAuth();
   const [session] = useState(getSessionVersion);
   const alive = useRef(true);
@@ -79,7 +78,9 @@ export function InspectorContent({
   const printersQuery = usePrinters({ enabled: administrator });
   const printers = printersQuery.data ?? [];
   const files = normalizeRecommendedGcodeFiles(
-    [...model.files].sort((a, b) => a.version - b.version),
+    [...versionFiles(model.files, model.active_design_version_id)].sort(
+      (a, b) => a.version - b.version,
+    ),
   );
   const revisions = files.filter((file) => file.file_type === "gcode");
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -150,19 +151,15 @@ export function InspectorContent({
   }
   const [preview, setPreview] = useState<PreviewMode | null>(null);
   const [sourceId, setSourceId] = useState<number | null>(null);
-  const [fileMenu, setFileMenu] = useState<number | null>(null);
   const viewer = useRef<HTMLDivElement>(null);
-  const meshFiles = files.filter(
-    (item) => meshTypes.has(item.file_type) && item.sliced_geometry !== "gcode_only",
-  );
+  const meshFiles = inspectorMeshFiles(files);
   const sourceFile = meshFiles.find((item) => item.id === sourceId) ?? meshFiles[0];
   const previews = model.previews ?? NO_PREVIEWS;
-  const hasImages = Boolean(
-    previews.large_cover_url || model.thumbnail_url || publishedViews(previews).length,
-  );
-  const imagesFirst = coverImageKind(previews, "full") === "photo";
+  const hasImages = hasPreviewImages(model);
   const showImages =
-    !sourceFile || (hasImages && (preview === "images" || (!preview && imagesFirst)));
+    !sourceFile ||
+    (hasImages && preview === "images") ||
+    (preview === null && opensOnImages(model));
   const showTabs = Boolean(sourceFile && hasImages);
   const viewerLoading = (
     <span role="status" className="flex items-center justify-center">
@@ -229,10 +226,8 @@ export function InspectorContent({
     setError(null);
     try {
       requireSessionVersion(session);
-      const saved = await updateModel(
-        model.id,
-        { description: intent.text.trim() || null },
-        intent.base,
+      const saved = await libraryWrite(client, savedEntry(client, "model"), () =>
+        updateModel(model.id, { description: intent.text.trim() || null }, intent.base),
       );
       requireSessionVersion(session);
       const accepted = await publish(saved);
@@ -255,12 +250,7 @@ export function InspectorContent({
       if (cause instanceof ApiError && cause.status === 412) {
         setDescriptionProblem("conflict");
         setDescriptionReviewed(null);
-      } else if (
-        !(cause instanceof ApiError) ||
-        cause.status === 0 ||
-        cause.status === 408 ||
-        cause.status >= 500
-      ) {
+      } else if (!(cause instanceof ApiError) || isUnknownOutcome(cause)) {
         setDescriptionProblem("unconfirmed");
         setDescriptionReviewed(null);
       } else {
@@ -354,7 +344,7 @@ export function InspectorContent({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopImmediatePropagation();
-        onClose();
+        if (!dismissPreviewAction(viewer.current)) onClose();
         return;
       }
     }
@@ -364,7 +354,13 @@ export function InspectorContent({
 
   return (
     <div className="library-inspector-body fade-in">
-      <div ref={viewer} role="region" aria-label={uiText("Preview")} className="relative">
+      <div
+        ref={viewer}
+        role="region"
+        tabIndex={-1}
+        aria-label={uiText("Preview")}
+        className="relative"
+      >
         {widthHandle}
         <div
           className="library-inspector-preview library-preview"
@@ -380,7 +376,7 @@ export function InspectorContent({
               onChange={setPreview}
               showIndicator={false}
               className="absolute left-3 top-3 z-10 w-fit max-w-full flex-wrap gap-0.5 rounded-lg border border-border bg-popover p-0.5"
-              tabClassName="inline-flex h-7 items-center px-2.5 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              tabClassName="inline-flex h-7 items-center px-2.5 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-md:h-11 pointer-coarse:h-11"
               activeTabClassName="bg-accent text-accent-foreground"
             />
           )}
@@ -393,6 +389,7 @@ export function InspectorContent({
               {!showImages && sourceFile ? (
                 <STLViewer
                   url={getAssetUrl(`/api/v1/files/${sourceFile.id}/stl`)}
+                  meshUrl={sourceFile.viewer_mesh_url}
                   modelId={model.id}
                 />
               ) : (
@@ -728,54 +725,23 @@ export function InspectorContent({
                   </span>
                   <Download className="h-4 w-4 shrink-0" aria-hidden />
                 </Button>
-                <DropdownMenu
-                  open={fileMenu === item.id}
-                  onOpenChange={(open) => setFileMenu(open ? item.id : null)}
-                  portal
-                  trigger={
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-haspopup="menu"
-                      aria-expanded={fileMenu === item.id}
-                      aria-label={uiText("Actions for {value1}", {
-                        value1: item.original_filename,
-                      })}
-                      onClick={() => setFileMenu(fileMenu === item.id ? null : item.id)}
-                    >
-                      <MoreHorizontal className="h-4 w-4" aria-hidden />
-                    </Button>
-                  }
-                >
-                  <button
+                {canPreview && (
+                  <Button
                     type="button"
-                    role="menuitem"
-                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-muted"
+                    variant="ghost"
+                    size="icon-sm"
+                    title={uiText("Open in viewer")}
+                    aria-label={`${uiText("Open in viewer")} ${item.original_filename}`}
                     onClick={() => {
-                      setFileMenu(null);
-                      download(item);
+                      setSourceId(item.id);
+                      setPreview("model");
+                      viewer.current?.focus({ preventScroll: true });
+                      viewer.current?.scrollIntoView({ block: "start" });
                     }}
                   >
-                    <Download className="h-4 w-4" aria-hidden />
-                    {uiText("Download")}
-                  </button>
-                  {canPreview && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-muted"
-                      onClick={() => {
-                        setFileMenu(null);
-                        setSourceId(item.id);
-                        setPreview("model");
-                        viewer.current?.scrollIntoView({ block: "nearest" });
-                      }}
-                    >
-                      <Box className="h-4 w-4" aria-hidden />
-                      {uiText("Open in viewer")}
-                    </button>
-                  )}
-                </DropdownMenu>
+                    <Box className="size-4" aria-hidden />
+                  </Button>
+                )}
               </li>
             );
           })}
@@ -787,6 +753,15 @@ export function InspectorContent({
             modelName={model.name}
             gcodeFiles={revisions}
             printerFiles={printerFiles.data ?? []}
+            printerFilesUnavailable={
+              printerFiles.isError
+                ? {
+                    error: printerFiles.error,
+                    retry: () => void printerFiles.refetch(),
+                    retrying: printerFiles.isFetching,
+                  }
+                : undefined
+            }
             open
             onOpenChange={setSendOpen}
             preselectFileId={file?.id}

@@ -6,7 +6,6 @@ import asyncio
 import errno
 import json
 import logging
-import math
 import socket
 import ssl
 import threading
@@ -18,15 +17,28 @@ from typing import Any
 from urllib.parse import quote, unquote, urlparse
 from uuid import uuid4
 
+from .bambu_feeds import (
+    ProjectFeeds,
+    ams_units,
+    hex_bits,
+    project_feed_payload,
+    tray_state,
+)
 from .catalog import PROVIDER_DEFINITIONS
 from .contracts import PrinterClient, SnapshotCallback
 from .models import (
+    CHAMBER_SENSOR,
     BambuConfig,
     Capability,
     PrinterConfig,
     PrinterSnapshot,
     ProviderError,
     ProviderId,
+    StartRefusal,
+    progress_fraction,
+    telemetry_counter,
+    telemetry_diameter,
+    telemetry_number,
 )
 
 LegacyStatusCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -36,8 +48,31 @@ _TEMPERATURE_FIELDS = {
     "extruder": {"temperature": "nozzle_temper", "target": "nozzle_target_temper"},
     "heater_bed": {"temperature": "bed_temper", "target": "bed_target_temper"},
 }
+_PRINT_COUNTERS = {
+    "plate_num": "external_plate_index",
+    "layer_num": "external_current_layer",
+    "total_layer_num": "external_total_layers",
+}
 _PART_FAN_FIELD = "cooling_fan_speed"
 _TEXT_GCODE = (".gcode", ".g", ".gco")
+
+
+def _decode_message(payload: bytes) -> object:
+    """Preserve decimal counter tokens when binary rounding could hide a fraction."""
+    text = payload.decode("utf-8")
+    body = json.loads(text)
+    report = body.get("print") if isinstance(body, dict) else None
+    if isinstance(report, dict):
+        rounded = [
+            key
+            for key in _PRINT_COUNTERS
+            if isinstance(value := report.get(key), float) and value.is_integer()
+        ]
+        if rounded:
+            exact = json.loads(text, parse_float=str)["print"]
+            for key in rounded:
+                report[key] = exact[key]
+    return body
 
 
 def _cache_component(name: str) -> bool:
@@ -48,16 +83,6 @@ def _cache_component(name: str) -> bool:
         and "/" not in name
         and "\\" not in name
     )
-
-
-def _telemetry_number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-        return None
-    try:
-        number = float(value)
-    except ValueError, OverflowError:
-        return None
-    return number if math.isfinite(number) else None
 
 
 # MQTT connects by LAN address while the leaf certificate identifies the
@@ -200,7 +225,7 @@ class BambuClient:
     _STATE_TO_MOONRAKER = {
         "idle": "standby",
         "prepare": "printing",
-        "slicing": "standby",
+        "slicing": "printing",
         "running": "printing",
         "pause": "paused",
         "finish": "complete",
@@ -242,20 +267,22 @@ class BambuClient:
         return uuid4().hex
 
     @staticmethod
-    def _default_mqtt_client() -> Any:
+    def _default_mqtt_client(*, reconnect: bool = True) -> Any:
         try:
             mqtt = import_module("paho.mqtt.client")
         except ModuleNotFoundError:
             raise ProviderError(
                 "bambu_mqtt_dependency_missing", code="provider_dependency_missing"
             ) from None
-        return mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        return mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2, reconnect_on_failure=reconnect
+        )
 
-    def _mqtt_client(self) -> Any:
+    def _mqtt_client(self, *, reconnect: bool = True) -> Any:
         client = (
             self._mqtt_client_factory()
             if self._mqtt_client_factory is not None
-            else self._default_mqtt_client()
+            else self._default_mqtt_client(reconnect=reconnect)
         )
         client.username_pw_set("bblp", self.access_code)
         context = ssl.create_default_context()
@@ -308,11 +335,21 @@ class BambuClient:
         *,
         accepts: Callable[[dict[str, Any]], bool],
         timeout: float = 10.0,
+        before_start: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         response: dict[str, Any] = {}
         connected = threading.Event()
         received = threading.Event()
         connection_error: list[str] = []
+        disconnected = threading.Event()
+        waiting_for: Callable[[dict[str, Any]], bool] | None = (
+            accepts if before_start is None else None
+        )
+
+        def on_disconnect(*_args: Any) -> None:
+            disconnected.set()
+            connected.set()
+            received.set()
 
         def on_connect(
             client: Any,
@@ -334,16 +371,37 @@ class BambuClient:
 
         def on_message(_client: Any, _userdata: Any, message: Any) -> None:
             try:
-                body = json.loads(message.payload.decode("utf-8"))
+                body = _decode_message(message.payload)
             except UnicodeDecodeError, ValueError:
                 return
-            if isinstance(body, dict) and accepts(body):
+            if (
+                isinstance(body, dict)
+                and getattr(message, "retain", False) is not True
+                and waiting_for is not None
+                and waiting_for(body)
+            ):
                 response.update(body)
                 received.set()
 
-        client = self._mqtt_client()
+        # A new one-shot client has no outbox. Disabling reconnect prevents
+        # paho from replaying an unacknowledged QoS 1 start after a socket loss.
+        client = self._mqtt_client(reconnect=before_start is None)
+
+        def publish(body: dict[str, Any]) -> None:
+            info = client.publish(
+                self._request_topic, json.dumps(body), qos=1, retain=False
+            )
+            publish_rc = getattr(info, "rc", 0)
+            if isinstance(publish_rc, int) and publish_rc != 0:
+                raise ProviderError(
+                    "bambu_command_not_published", code="provider_transport_error"
+                )
+
         client.on_connect = on_connect
         client.on_message = on_message
+        if before_start is not None:
+            client.on_disconnect = on_disconnect
+        start_published = False
         try:
             client.connect(self.host, 8883, keepalive=30)
             client.loop_start()
@@ -355,24 +413,69 @@ class BambuClient:
                 raise ProviderError(
                     connection_error[0], code="provider_authentication_failed"
                 )
-            info = client.publish(
-                self._request_topic, json.dumps(payload), qos=1, retain=False
-            )
-            publish_rc = getattr(info, "rc", 0)
-            if isinstance(publish_rc, int) and publish_rc != 0:
-                raise ProviderError(
-                    "bambu_command_not_published", code="provider_transport_error"
-                )
-            if not received.wait(timeout):
+            if before_start is not None:
+                waiting_for = self._is_full_status
+                publish(self._pushall())
+                if not received.wait(timeout) or disconnected.is_set():
+                    raise ProviderError("feed_state_unknown", code="feed_state_unknown")
+                before_start(response["print"])
+                waiting_for = accepts
+                response.clear()
+                received.clear()
+                if disconnected.is_set():
+                    raise ProviderError("feed_state_unknown", code="feed_state_unknown")
+                start_published = True
+            publish(payload)
+            if not received.wait(timeout) or not response:
                 raise ProviderError("bambu_response_timeout", code="provider_timeout")
             return response
+        except Exception as exc:
+            if start_published:
+                raise ProviderError(
+                    "dispatch_outcome_unknown", code="dispatch_outcome_unknown"
+                ) from exc
+            raise
         finally:
             try:
                 client.disconnect()
             finally:
                 client.loop_stop()
 
-    async def _send_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _is_full_status(body: dict[str, Any]) -> bool:
+        report = body.get("print")
+        return (
+            isinstance(report, dict)
+            and report.get("command") == "push_status"
+            and report.get("msg", 0) == 0
+            and "gcode_state" in report
+        )
+
+    def _pushall(self) -> dict[str, Any]:
+        return {
+            "pushing": {
+                "sequence_id": self._next_sequence_id(),
+                "command": "pushall",
+                "version": 1,
+                "push_target": 1,
+            }
+        }
+
+    @classmethod
+    def _require_idle(cls, report: dict[str, Any]) -> None:
+        state = str(report.get("gcode_state", "")).lower()
+        if state in {"idle", "finish", "failed"}:
+            return
+        occupied = cls._STATE_TO_MOONRAKER.get(state) in {"printing", "paused"}
+        refusal = StartRefusal.BUSY if occupied else StartRefusal.NOT_READY
+        raise ProviderError(refusal.value, code=refusal.value)
+
+    async def _send_command(
+        self,
+        payload: dict[str, Any],
+        *,
+        before_start: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         request = payload.get("print", {})
         sequence_id = str(request.get("sequence_id", ""))
         command = request.get("command")
@@ -388,7 +491,7 @@ class BambuClient:
 
         try:
             response = await asyncio.to_thread(
-                self._mqtt_request, payload, accepts=accepts
+                self._mqtt_request, payload, accepts=accepts, before_start=before_start
             )
             report = response.get("print", {})
             if str(report.get("result", "")).lower() != "success":
@@ -721,7 +824,7 @@ class BambuClient:
         if filename:
             print_stats["filename"] = str(filename)
         if "mc_remaining_time" in print_report:
-            minutes = _telemetry_number(print_report["mc_remaining_time"])
+            minutes = telemetry_number(print_report["mc_remaining_time"])
             print_stats["remaining_minutes"] = (
                 int(minutes)
                 if minutes is not None and minutes >= 0 and minutes.is_integer()
@@ -729,30 +832,26 @@ class BambuClient:
             )
         if isinstance(print_report.get("sdcard"), bool):
             status["bambu_storage"] = {"card_present": print_report["sdcard"]}
-        chamber = _telemetry_number(print_report.get("chamber_temper"))
+        chamber = telemetry_number(print_report.get("chamber_temper"))
         if chamber is not None:
-            status["temperature_sensor chamber"] = {"temperature": chamber}
+            status[CHAMBER_SENSOR] = {"temperature": chamber}
         if "print_error" in print_report:
             print_stats["message"] = print_report.get("print_error") or ""
         if print_stats:
             status["print_stats"] = print_stats
-        if print_report.get("mc_percent") is not None:
-            try:
-                progress = float(print_report["mc_percent"]) / 100.0
-            except TypeError, ValueError:
-                pass
-            else:
-                status["virtual_sdcard"] = {"progress": max(0.0, min(1.0, progress))}
+        percent = print_report.get("mc_percent")
+        if percent is not None or self._is_full_status(report):
+            status["virtual_sdcard"] = {"progress": progress_fraction(percent)}
 
         for heater, fields in _TEMPERATURE_FIELDS.items():
             readings = {
                 field: number
                 for field, source in fields.items()
-                if (number := _telemetry_number(print_report.get(source))) is not None
+                if (number := telemetry_number(print_report.get(source))) is not None
             }
             if readings:
                 status[heater] = readings
-        fan_level = _telemetry_number(print_report.get(_PART_FAN_FIELD))
+        fan_level = telemetry_number(print_report.get(_PART_FAN_FIELD))
         if fan_level is not None and 0 <= fan_level <= 15:
             status["fan"] = {"speed": fan_level / 15}
 
@@ -763,26 +862,39 @@ class BambuClient:
             "project_id": "external_project_id",
             "profile_id": "external_profile_id",
             "gcode_file": "external_gcode_file",
-            "plate_num": "external_plate_index",
-            "nozzle_diameter": "external_nozzle_diameter",
         }
         for source, target in metadata_fields.items():
             value = print_report.get(source)
             if value is not None and value != "":
                 print_stats[target] = value
-        for source, target in (
-            ("layer_num", "external_current_layer"),
-            ("total_layer_num", "external_total_layers"),
-        ):
-            count = _telemetry_number(print_report.get(source))
-            if count is not None and count >= 0 and count.is_integer():
-                print_stats[target] = int(count)
+        # The printer's own start of the current run (epoch seconds). Unlike
+        # task_id, which is 0 for plain G-code started on the LAN, it differs
+        # between two runs of the same file.
+        started = telemetry_number(print_report.get("gcode_start_time"))
+        if started is not None and started > 0 and started.is_integer():
+            print_stats["run_started_at"] = int(started)
+        for source, target in _PRINT_COUNTERS.items():
+            count = telemetry_counter(print_report.get(source))
+            if count is not None:
+                print_stats[target] = count
+        nozzle_diameter = telemetry_diameter(print_report.get("nozzle_diameter"))
+        if nozzle_diameter is not None:
+            print_stats["external_nozzle_diameter"] = nozzle_diameter
+            status["material_tools"] = [
+                {
+                    "tool_key": "tool0",
+                    "label": "Tool 0",
+                    "nozzle_diameter_mm": nozzle_diameter,
+                }
+            ]
         if print_stats:
             status["print_stats"] = print_stats
         if isinstance(print_report, dict) and (
             "ams" in print_report or "vt_tray" in print_report
         ):
-            for slot in self._normalize_ams_slots(print_report):
+            for slot in self._normalize_ams_slots(
+                {key: value for key, value in print_report.items() if key != "vir_slot"}
+            ):
                 key = str(slot["slot_key"])
                 if (
                     key == "external"
@@ -793,21 +905,19 @@ class BambuClient:
                     slot.update(label="External spool 255", tool_key=None)
                 self._material_slots[key] = slot
         self._update_external_inputs(print_report.get("vir_slot"))
+        if print_report.get("command") == "push_status":
+            fresh_rfid = {
+                slot["slot_key"]: {
+                    "tray_uuid": slot["tray_uuid"],
+                    "remain_percent": slot["remain_percent"],
+                }
+                for slot in self._normalize_ams_slots(print_report)
+                if slot.get("tray_uuid") and slot.get("remain_percent") is not None
+            }
+            if fresh_rfid:
+                status["bambu_rfid"] = fresh_rfid
         if self._material_slots:
             status["material_slots"] = list(self._material_slots.values())
-        nozzle = print_report.get("nozzle_diameter")
-        try:
-            nozzle_diameter = float(nozzle) if nozzle is not None else None
-        except TypeError, ValueError:
-            nozzle_diameter = None
-        if nozzle_diameter is not None and nozzle_diameter > 0:
-            status["material_tools"] = [
-                {
-                    "tool_key": "tool0",
-                    "label": "Tool 0",
-                    "nozzle_diameter_mm": nozzle_diameter,
-                }
-            ]
         return status
 
     def _update_external_inputs(self, inputs: object) -> None:
@@ -856,48 +966,72 @@ class BambuClient:
     @staticmethod
     def _normalize_ams_slots(print_report: dict[str, Any]) -> list[dict[str, Any]]:
         slots: list[dict[str, Any]] = []
-        ams_root = print_report.get("ams")
-        units = ams_root.get("ams", []) if isinstance(ams_root, dict) else []
-        if isinstance(units, list):
-            for unit in units:
-                if not isinstance(unit, dict):
-                    continue
-                unit_id = str(unit.get("id", len(slots)))
+        units = ams_units(print_report)
+        if units is not None:
+            tray_bits = hex_bits(print_report["ams"].get("tray_exist_bits"))
+            for unit_id, unit in units.items():
                 trays = unit.get("tray", [])
                 if not isinstance(trays, list):
                     continue
                 for tray in trays:
-                    if not isinstance(tray, dict):
+                    if not isinstance(tray, dict) or "id" not in tray:
                         continue
-                    tray_id = str(tray.get("id", len(slots)))
-                    material = str(tray.get("tray_type") or "").strip() or None
-                    color = str(tray.get("tray_color") or "").strip().upper()
-                    color_hex = f"#{color[:6]}" if len(color) >= 6 else None
+                    tray_id = str(tray["id"])
+                    present = None
+                    if (
+                        tray_bits is not None
+                        and unit_id in {"0", "1", "2", "3"}
+                        and tray_id in {"0", "1", "2", "3"}
+                    ):
+                        present = bool(
+                            tray_bits & (1 << (int(unit_id) * 4 + int(tray_id)))
+                        )
                     slots.append(
                         {
                             "slot_key": f"ams:{unit_id}:{tray_id}",
                             "label": f"AMS {unit_id} tray {tray_id}",
                             "tool_key": "tool0",
-                            "state": "loaded" if material else "empty",
-                            "material_type": material,
-                            "color_hex": color_hex,
+                            **tray_state(tray, physically_present=present),
                         }
                     )
-        virtual = print_report.get("vt_tray")
-        if isinstance(virtual, dict):
-            material = str(virtual.get("tray_type") or "").strip() or None
-            color = str(virtual.get("tray_color") or "").strip().upper()
+        external = print_report.get("vt_tray")
+        if isinstance(external, dict):
             slots.append(
                 {
                     "slot_key": "external",
                     "label": "External spool",
                     "tool_key": "tool0",
-                    "state": "loaded" if material else "empty",
-                    "material_type": material,
-                    "color_hex": f"#{color[:6]}" if len(color) >= 6 else None,
+                    **tray_state(external),
                 }
             )
-        return slots
+        virtual = print_report.get("vir_slot")
+        if isinstance(virtual, list):
+            for feed in virtual:
+                if not isinstance(feed, dict) or str(feed.get("id")) not in {
+                    "254",
+                    "255",
+                }:
+                    continue
+                key = "external" if str(feed["id"]) == "255" else "external:254"
+                if key == "external" and isinstance(external, dict):
+                    continue
+                slots.append(
+                    {
+                        "slot_key": key,
+                        "label": f"External spool {feed['id']}",
+                        "tool_key": None,
+                        **tray_state(feed),
+                    }
+                )
+        return [
+            {
+                key: value
+                for key, value in slot.items()
+                if key not in {"tray_uuid", "tray_info_idx", "remain_percent"}
+                or value is not None
+            }
+            for slot in slots
+        ]
 
     def _normalize_project_request(self, report: dict[str, Any]) -> dict[str, Any]:
         """Extract a best-effort FTPS capture hint from project_file traffic."""
@@ -945,14 +1079,7 @@ class BambuClient:
         """Return the existing provider result envelope unchanged."""
 
         self._check("query_status")
-        payload = {
-            "pushing": {
-                "sequence_id": self._next_sequence_id(),
-                "command": "pushall",
-                "version": 1,
-                "push_target": 1,
-            }
-        }
+        payload = self._pushall()
         try:
             body = await asyncio.to_thread(
                 self._mqtt_request,
@@ -1016,12 +1143,20 @@ class BambuClient:
         self._check("delete_file")
         raise NotImplementedError
 
-    async def start(self, remote_filename: str) -> dict[str, Any]:
+    async def start(
+        self, remote_filename: str, *, before_publish: Callable[[], None] | None = None
+    ) -> dict[str, Any]:
         self._check("start")
         if not all(_cache_component(part) for part in remote_filename.split("/")):
             raise ProviderError("invalid_bambu_remote_filename", code="provider_error")
         if not remote_filename.lower().endswith(_TEXT_GCODE):
             raise ProviderError("artifact_format_not_supported")
+
+        def gate(report: dict[str, Any]) -> None:
+            self._require_idle(report)
+            if before_publish is not None:
+                before_publish()
+
         return await self._send_command(
             {
                 "print": {
@@ -1029,11 +1164,19 @@ class BambuClient:
                     "command": "gcode_file",
                     "param": f"/cache/{remote_filename}",
                 }
-            }
+            },
+            before_start=gate,
         )
 
     async def start_project(
-        self, remote_filename: str, plate_index: int, subtask_id: str
+        self,
+        remote_filename: str,
+        plate_index: int,
+        subtask_id: str,
+        *,
+        feeds: ProjectFeeds | None = None,
+        on_validated: Callable[[dict[str, Any]], None] | None = None,
+        before_publish: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Start the selected toolpath in an uploaded SD-card project."""
         self._check("start")
@@ -1043,17 +1186,46 @@ class BambuClient:
             raise ProviderError("invalid_bambu_remote_filename", code="provider_error")
         if type(plate_index) is not int or plate_index < 0:
             raise ProviderError("invalid_plate_index", code="provider_error")
-        return await self._send_command(
-            {
-                "print": {
-                    "sequence_id": self._next_sequence_id(),
-                    "command": "project_file",
-                    "subtask_id": subtask_id,
-                    "url": f"file:///sdcard/cache/{quote(remote_filename, safe='')}",
-                    "param": f"Metadata/plate_{plate_index}.gcode",
+        request = {
+            "sequence_id": self._next_sequence_id(),
+            "command": "project_file",
+            "subtask_id": subtask_id,
+            "task_id": subtask_id,
+            "project_id": subtask_id,
+            "ams_mapping2": [],
+            "url": f"file:///sdcard/cache/{quote(remote_filename, safe='')}",
+            "param": f"Metadata/plate_{plate_index}.gcode",
+        }
+        replaced: dict[str, str] = {}
+        rfid_start: dict[str, dict[str, Any]] = {}
+
+        def gate(report: dict[str, Any]) -> None:
+            self._require_idle(report)
+            if feeds is not None:
+                slots = {
+                    slot["slot_key"]: slot for slot in self._normalize_ams_slots(report)
                 }
-            }
-        )
+                mapping, swaps = project_feed_payload(self.serial, report, feeds, slots)
+                for assignment in feeds.assignments:
+                    slot = slots[assignment.slot_key]
+                    if slot.get("tray_uuid") and slot.get("remain_percent") is not None:
+                        rfid_start[assignment.slot_key] = {
+                            "tray_uuid": slot["tray_uuid"],
+                            "remain_percent": slot["remain_percent"],
+                        }
+                request.update(mapping)
+                replaced.update(swaps)
+                if on_validated is not None and (replaced or rfid_start):
+                    on_validated({"replaced_trays": replaced, "rfid_start": rfid_start})
+            if before_publish is not None:
+                before_publish()
+
+        result = await self._send_command({"print": request}, before_start=gate)
+        if replaced:
+            result["replaced_trays"] = replaced
+        if rfid_start:
+            result["rfid_start"] = rfid_start
+        return result
 
     async def pause(self) -> dict[str, Any]:
         self._check("pause")
@@ -1135,7 +1307,7 @@ class BambuClient:
 
         def on_message(_client: Any, _userdata: Any, message: Any) -> None:
             try:
-                body = json.loads(message.payload.decode("utf-8"))
+                body = _decode_message(message.payload)
             except UnicodeDecodeError, ValueError:
                 return
             if not isinstance(body, dict) or not isinstance(body.get("print"), dict):

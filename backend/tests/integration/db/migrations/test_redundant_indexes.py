@@ -17,6 +17,7 @@ from tests.factories import (
     build_printer,
     build_provenance_source,
 )
+from tests.factories.migration_rows import orm_writable
 
 KEYS = {
     "external_library_checkpoints": ["library_id"],
@@ -43,7 +44,7 @@ class TestRedundantIndexes:
             for revision in ("fresh", "1abdc2e1a5b7", "f495a54a8a1a"):
                 if revision == "1abdc2e1a5b7":
                     command.downgrade(config, revision)
-                    with Session(engine) as session:
+                    with orm_writable(engine), Session(engine) as session:
                         build_multipart_model(session, "Assembly")
                         source = build_provenance_source(session, build_model(session))
                         for i in range(3):
@@ -120,7 +121,7 @@ class TestPrintHistoryIndexes:
             for stage in ("fresh", "previous", "upgraded"):
                 if stage == "previous":
                     command.downgrade(config, "f495a54a8a1a")
-                    with Session(engine) as session:
+                    with orm_writable(engine), Session(engine) as session:
                         model = build_model(session)
                         file = build_file(session, model)
                         printer = build_printer(session)
