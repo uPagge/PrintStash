@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from typing import Callable, Iterable, List, Mapping, Optional
 
-from sqlmodel import Session, select
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, col, select
 
 from app.core.errors import ErrorKind, OperationError
 from app.db.models import Collection, Tag
 from app.db.projections import content_changed
 from app.db.scopes import live, trashed
 from app.db.text_bounds import column_length
+from app.db.transactions import begin_write
 from app.modules.storage.storage import bounded_slug, ensure_unique_slug, slugify
 
 
@@ -121,6 +123,119 @@ def _path_taken(session: Session, parent_path: str | None) -> Callable[[str], bo
         )
 
     return taken
+
+
+def collection_named(
+    session: Session,
+    parent_id: int | None,
+    name: str,
+    *,
+    in_trash: bool,
+) -> Optional[Collection]:
+    """The child of *parent_id* called *name*, ignoring case.
+
+    A new collection clashes with a sibling of
+    the same name, never with one whose different name happens to share its
+    slug: every Cyrillic or CJK name slugs to ``model``. Case is folded here
+    rather than in SQL because SQLite's ``lower`` folds ASCII only.
+    """
+    siblings = (
+        select(Collection)
+        .where(
+            Collection.parent_id == parent_id,
+            trashed(Collection) if in_trash else live(Collection),
+        )
+        .order_by(col(Collection.id))
+    )
+    folded = name.casefold()
+    return next(
+        (row for row in session.exec(siblings) if row.name.casefold() == folded),
+        None,
+    )
+
+
+def free_collection_slug(
+    session: Session,
+    parent_path: str | None,
+    name: str,
+) -> str:
+    """A slug under *parent_path* that no other collection holds.
+
+    A trashed collection keeps its path reserved,
+    so restoring it can never collide with a collection created meanwhile.
+    """
+    taken = _path_taken(session, parent_path)
+    return ensure_unique_slug(
+        collection_slug(name), taken, max_length=column_length(Collection.slug)
+    )
+
+
+_PLACEMENT_ATTEMPTS = 3
+
+
+def place_collection(
+    session: Session, parent: Optional[Collection], name: str
+) -> Collection:
+    """Give *parent* a child called *name*, the caller having found no live one.
+
+    A trashed child of that name comes back instead of a second one beside it.
+    Otherwise a new collection takes a free path, so a trashed collection with
+    another name keeps its contents and path for its own restore. Two requests
+    can place the same folder at once: the loser's insert meets the unique
+    path index, and it adopts the winner's collection when that has the same
+    name, or takes the next free path. Flushes and leaves the commit to the
+    caller.
+    """
+    parent_id = parent.id if parent else None
+    revived = collection_named(session, parent_id, name, in_trash=True)
+    if revived is not None:
+        revived.deleted_at = None
+        revived.deleted_by = None
+        revived.name = collection_name(name)
+        session.add(revived)
+        content_changed(session, "collection", (revived.id,))
+        session.flush()
+        return revived
+    parent_path = parent.path if parent else None
+    for _attempt in range(_PLACEMENT_ATTEMPTS):
+        slug = free_collection_slug(session, parent_path, name)
+        created = Collection(
+            name=collection_name(name),
+            slug=slug,
+            parent_id=parent_id,
+            path=collection_child_path(parent_path, slug),
+        )
+        try:
+            with session.begin_nested():
+                session.add(created)
+                session.flush()
+        except IntegrityError:
+            winner = collection_named(session, parent_id, name, in_trash=False)
+            if winner is not None:
+                return winner
+            continue
+        content_changed(session, "collection", (created.id,))
+        return created
+    raise OperationError("collection_busy", kind=ErrorKind.BUSY)
+
+
+def create_collection_at(
+    session: Session, parent: Collection | None, name: str
+) -> Collection:
+    """Create a named child or resolve the admin's slash-separated root path."""
+    begin_write(session, immediate=True)
+    if parent is None and "/" in name:
+        for part in (segment.strip() for segment in name.split("/")):
+            if part:
+                parent = collection_named(
+                    session, parent.id if parent else None, part, in_trash=False
+                ) or place_collection(session, parent, part)
+        if parent is None:
+            raise OperationError("collection_name_required")
+        return parent
+    if collection_named(session, parent.id if parent else None, name, in_trash=False):
+        raise OperationError("collection_already_exists", kind=ErrorKind.CONFLICT)
+    return place_collection(session, parent, name)
 
 
 def allocate_collection_slug_for_move(

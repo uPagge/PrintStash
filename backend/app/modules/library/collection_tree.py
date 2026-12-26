@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Iterable, Sequence
@@ -402,9 +403,17 @@ def search(
     visible = rbac.accessible_collection_ids_stmt(session, user)
     allowed = rbac.accessible_collection_ids_stmt(session, user, minimum)
     stmt = sa_select(*_columns()).where(Collection.id.in_(allowed))  # type: ignore[union-attr]
-    needle = query.strip().lower()
+    needle = query.strip()
     if needle:
-        stmt = stmt.where(func.lower(Collection.name).contains(needle, autoescape=True))
+        if session.get_bind().dialect.name == "sqlite" and not needle.isascii():
+            # SQLite lower() only folds ASCII. SQLAlchemy supplies Python REGEXP.
+            stmt = stmt.where(
+                col(Collection.name).regexp_match("(?i)" + re.escape(needle))
+            )
+        else:
+            stmt = stmt.where(
+                func.lower(Collection.name).contains(needle.lower(), autoescape=True)
+            )
     rows, next_cursor = _page(session, stmt, cursor, limit)
     return CollectionPage(
         items=_nodes(session, user, rows, visible), next_cursor=next_cursor

@@ -299,60 +299,24 @@ def create_collection(
     session: Session = Depends(get_session),
 ) -> CollectionRead:
     name = payload.name.strip()
-    if "/" in name and payload.parent_id is None:
-        if not current_user.is_superuser:
-            raise HTTPException(
-                status_code=403, detail="root_collection_admin_required"
-            )
-        collection = taxonomy.resolve_or_create_collection(session, name)
-        if collection is None:
-            raise HTTPException(status_code=400, detail="collection_name_required")
-        return _collection_read(
-            session,
-            current_user,
-            collection,
-            model_count=_collection_model_count(session, collection.path, current_user),
-        )
-
-    slug = taxonomy.collection_slug(name)
-    parent_id = payload.parent_id
-    path = taxonomy.collection_child_path(None, slug)
-    if parent_id is not None:
+    parent = None
+    if payload.parent_id is not None:
         parent = get_or_404(session, Collection, payload.parent_id, "parent_not_found")
         rbac.require_collection_role(
             session, current_user, parent.id, CollectionRole.ADMIN
         )
-        path = taxonomy.collection_child_path(parent.path, slug)
     elif not current_user.is_superuser:
         raise HTTPException(status_code=403, detail="root_collection_admin_required")
 
-    existing = session.exec(select(Collection).where(Collection.path == path)).first()
-    if existing is not None:
-        if existing.deleted_at is None:
-            raise HTTPException(status_code=409, detail="collection_already_exists")
-        # Revive a previously-trashed collection sitting at this path instead of
-        # creating a duplicate-path row.
-        existing.deleted_at = None
-        existing.deleted_by = None
-        existing.name = name
-        existing.parent_id = parent_id
-        session.add(existing)
-        content_changed(session, "collection", [existing.id])
-        session.commit()
-        session.refresh(existing)
-        return _collection_read(
-            session,
-            current_user,
-            existing,
-            model_count=_collection_model_count(session, existing.path, current_user),
-        )
-
-    collection = Collection(name=name, slug=slug, parent_id=parent_id, path=path)
-    session.add(collection)
-    content_changed(session, "collection", (row.id for row in (collection,)))
+    collection = taxonomy.create_collection_at(session, parent, name)
     session.commit()
     session.refresh(collection)
-    return _collection_read(session, current_user, collection, model_count=0)
+    return _collection_read(
+        session,
+        current_user,
+        collection,
+        model_count=_collection_model_count(session, collection.path, current_user),
+    )
 
 
 @router.patch(
